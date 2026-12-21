@@ -44,6 +44,7 @@ from PyQt6.QtGui import (
     QColor,
     QContextMenuEvent,
     QDragEnterEvent,
+    QDragMoveEvent,
     QDropEvent,
     QFont,
     QIcon,
@@ -67,10 +68,17 @@ from PyQt6.QtOpenGLWidgets import QOpenGLWidget
 from PyQt6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QCheckBox,
     QComboBox,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QFrame,
+    QGroupBox,
     QHBoxLayout,
+    QHeaderView,
+    QKeySequenceEdit,
     QLabel,
     QLineEdit,
     QListWidget,
@@ -80,9 +88,13 @@ from PyQt6.QtWidgets import (
     QProgressBar,
     QPushButton,
     QSlider,
+    QSpinBox,
     QSplitter,
     QStyle,
     QStyleOptionSlider,
+    QTableWidget,
+    QTableWidgetItem,
+    QTabWidget,
     QVBoxLayout,
     QWidget,
 )
@@ -130,6 +142,96 @@ PLAYBACK_RATES = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
 
 MPRIS_SERVICE = "org.mpris.MediaPlayer2.srt_mpv_player"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
+
+DEFAULT_HOTKEYS: dict[str, str] = {
+    "play_pause": "Space",
+    "seek_back": "Left",
+    "seek_fwd": "Right",
+    "frame_back": "Ctrl+Left",
+    "frame_fwd": "Ctrl+Right",
+    "prev_cue": "Alt+Left",
+    "next_cue": "Alt+Right",
+    "offset_back": "Z",
+    "offset_fwd": "X",
+    "toggle_subs": "V",
+    "toggle_sidebar": "T",
+    "toggle_mute": "M",
+    "toggle_keep_top": "K",
+    "toggle_ab_loop": "L",
+    "screenshot": "S",
+    "fullscreen": "F",
+    "fs_controls": "C",
+    "speed_down": "[",
+    "speed_up": "]",
+    "font_up": "=",
+    "font_down": "-",
+    "open_file": "Ctrl+O",
+    "filter_transcript": "Ctrl+F",
+    "copy_subtitle": "Ctrl+C",
+    "edit_cue": "F2",
+    "undo_edit": "Ctrl+Z",
+    "redo_edit": "Ctrl+Shift+Z",
+    "open_settings": "Ctrl+,",
+}
+
+HOTKEY_LABELS: list[tuple[str, str]] = [
+    ("play_pause", "Play / Pause"),
+    ("seek_back", "Seek Backward"),
+    ("seek_fwd", "Seek Forward"),
+    ("frame_back", "Step Backward 1 Frame"),
+    ("frame_fwd", "Step Forward 1 Frame"),
+    ("prev_cue", "Previous Subtitle Cue"),
+    ("next_cue", "Next Subtitle Cue"),
+    ("offset_back", "Subtitle Offset Earlier"),
+    ("offset_fwd", "Subtitle Offset Later"),
+    ("toggle_subs", "Show / Hide Subtitles"),
+    ("toggle_sidebar", "Toggle Transcript Sidebar"),
+    ("toggle_mute", "Mute / Unmute"),
+    ("toggle_keep_top", "Keep on Top While Playing"),
+    ("toggle_ab_loop", "A-B Loop Start / End / Off"),
+    ("screenshot", "Save Screenshot"),
+    ("fullscreen", "Toggle Fullscreen"),
+    ("fs_controls", "Peek Controls (Fullscreen)"),
+    ("speed_down", "Decrease Playback Speed"),
+    ("speed_up", "Increase Playback Speed"),
+    ("font_up", "Increase Subtitle Font Size"),
+    ("font_down", "Decrease Subtitle Font Size"),
+    ("open_file", "Open Media File"),
+    ("filter_transcript", "Filter Transcript"),
+    ("copy_subtitle", "Copy Active Subtitle"),
+    ("edit_cue", "Edit Selected Cue Inline"),
+    ("undo_edit", "Undo Inline SRT Edit"),
+    ("redo_edit", "Redo Inline SRT Edit"),
+    ("open_settings", "Open Settings"),
+]
+
+SRT_EXPORT_MODES: list[tuple[str, str]] = [
+    ("same_or_fallback", "Same folder as media (fallback to Subtitled dir)"),
+    ("always_fallback", "Always save to Subtitled dir"),
+    ("none", "Do not auto-save SRT (memory only)"),
+]
+
+VIDEO_EMBED_MODES: list[tuple[str, str]] = [
+    ("embed_suffix", "Embed into <name>_subtitled.<ext>"),
+    ("srt_only", "External .srt only (skip ffmpeg remux)"),
+]
+
+
+def event_to_keyseqs(event: QKeyEvent) -> list[QKeySequence]:
+    key = event.key()
+    if key in (
+        Qt.Key.Key_Control,
+        Qt.Key.Key_Shift,
+        Qt.Key.Key_Alt,
+        Qt.Key.Key_Meta,
+        Qt.Key.Key_unknown,
+    ):
+        return []
+    seqs = [QKeySequence(event.keyCombination())]
+    mods = event.modifiers()
+    if mods == Qt.KeyboardModifier.ShiftModifier and 0x20 <= key <= 0x7E and not (0x41 <= key <= 0x5A):
+        seqs.append(QKeySequence(key))
+    return seqs
 
 PNG_SAFE_CHUNKS = {
     b"IHDR",
@@ -626,8 +728,8 @@ def parse_srt(path: Path) -> list[Cue]:
     return cues
 
 
-def fallback_subtitled_dir() -> Path:
-    d = Path.home() / "Videos" / "Subtitled"
+def fallback_subtitled_dir(custom_dir: Path | None = None) -> Path:
+    d = (custom_dir or (Path.home() / "Videos" / "Subtitled")).expanduser()
     d.mkdir(parents=True, exist_ok=True)
     return d
 
@@ -687,18 +789,32 @@ def embed_srt_in_video(video_path: Path, srt_path: Path, output_path: Path) -> N
     os.replace(tmp_out, output_path)
 
 
-def export_subtitles_and_embed(media_path: Path, cues: list[Cue]) -> tuple[Path, Path | None]:
-    out_srt = media_path.with_suffix(".srt")
-    try:
-        write_srt_atomic(out_srt, cues)
-        target_dir = media_path.parent
-    except OSError:
-        target_dir = fallback_subtitled_dir()
+def export_subtitles_and_embed(
+    media_path: Path,
+    cues: list[Cue],
+    srt_mode: str = "same_or_fallback",
+    embed_mode: str = "embed_suffix",
+    fallback_dir: Path | None = None,
+) -> tuple[Path | None, Path | None]:
+    if srt_mode == "none":
+        return None, None
+
+    if srt_mode == "always_fallback":
+        target_dir = fallback_subtitled_dir(fallback_dir)
         out_srt = target_dir / f"{media_path.stem}.srt"
         write_srt_atomic(out_srt, cues)
+    else:
+        out_srt = media_path.with_suffix(".srt")
+        try:
+            write_srt_atomic(out_srt, cues)
+            target_dir = media_path.parent
+        except OSError:
+            target_dir = fallback_subtitled_dir(fallback_dir)
+            out_srt = target_dir / f"{media_path.stem}.srt"
+            write_srt_atomic(out_srt, cues)
 
     embedded_path: Path | None = None
-    if media_path.suffix.lower() in VIDEO_EXTS:
+    if embed_mode == "embed_suffix" and media_path.suffix.lower() in VIDEO_EXTS:
         base_stem = media_path.stem.removesuffix("_subtitled")
         embedded_path = target_dir / f"{base_stem}_subtitled{media_path.suffix}"
         if embedded_path.resolve() == media_path.resolve():
@@ -707,8 +823,9 @@ def export_subtitles_and_embed(media_path: Path, cues: list[Cue]) -> tuple[Path,
     return out_srt, embedded_path
 
 
-def find_matching_srt(media_path: Path) -> Path | None:
-    search_dirs = [media_path.parent, Path.home() / "Videos" / "Subtitled"]
+def find_matching_srt(media_path: Path, fallback_dir: Path | None = None) -> Path | None:
+    fb = (fallback_dir or (Path.home() / "Videos" / "Subtitled")).expanduser()
+    search_dirs = [media_path.parent, fb]
     stems = [media_path.stem]
     if media_path.stem.endswith("_subtitled"):
         stems.append(media_path.stem.removesuffix("_subtitled"))
@@ -1064,6 +1181,7 @@ class ClickSlider(QSlider):
         self._waveform_peaks: list[float] = []
         self._show_waveform: bool = True
         self.setMouseTracking(True)
+        self.setAcceptDrops(True)
         self.setFixedHeight(18)
 
     def set_buffer_value(self, value: int) -> None:
@@ -1433,6 +1551,7 @@ class MpvRenderView(QOpenGLWidget):
     gl_ready = pyqtSignal()
     gl_error = pyqtSignal(str)
     open_requested = pyqtSignal()
+    settings_requested = pyqtSignal()
     transcribe_requested = pyqtSignal()
     screenshot_requested = pyqtSignal()
     fullscreen_requested = pyqtSignal()
@@ -1762,9 +1881,13 @@ class MpvRenderView(QOpenGLWidget):
                 sub_actions[act] = int(t["id"])
 
         menu.addSeparator()
-        shot_label = "Save Screenshot (S)" if self.has_video() else "Save Subtitle Screenshot (S)"
+        shot_key = win._hotkey_label("screenshot") if hasattr(win, "_hotkey_label") else "S"
+        shot_label = f"Save Screenshot ({shot_key})" if self.has_video() else f"Save Subtitle Screenshot ({shot_key})"
         act_shot = menu.addAction(shot_label)
         act_shot.setEnabled(self.has_video() or bool(self.active_subtitle()))
+        menu.addSeparator()
+        cfg_key = win._hotkey_label("open_settings") if hasattr(win, "_hotkey_label") else "Ctrl+,"
+        act_settings = menu.addAction(f"Settings... ({cfg_key})")
 
         chosen = menu.exec(event.globalPos())
         if chosen is act_open:
@@ -1795,7 +1918,18 @@ class MpvRenderView(QOpenGLWidget):
             self.embedded_sub_selected.emit(sub_actions[chosen])
         elif chosen is act_shot:
             self.screenshot_requested.emit()
+        elif chosen is act_settings:
+            self.settings_requested.emit()
         event.accept()
+
+    def dragEnterEvent(self, event: QDragEnterEvent) -> None:
+        self.window().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        self.window().dragMoveEvent(event)
+
+    def dropEvent(self, event: QDropEvent) -> None:
+        self.window().dropEvent(event)
 
 
 if HAS_QT_DBUS:
@@ -2047,12 +2181,20 @@ class WhisperCppWorker(BaseWhisperWorker):
         cli_path: Path,
         model_path: Path,
         device_pref: str,
+        language: str = "auto",
+        srt_mode: str = "same_or_fallback",
+        embed_mode: str = "embed_suffix",
+        fallback_dir: Path | None = None,
     ) -> None:
         super().__init__()
         self.media_path = media_path
         self.cli_path = cli_path
         self.model_path = model_path
         self.device_pref = device_pref
+        self.language = language or "auto"
+        self.srt_mode = srt_mode
+        self.embed_mode = embed_mode
+        self.fallback_dir = fallback_dir
         self._proc_lock = threading.Lock()
         self._proc: subprocess.Popen | None = None
 
@@ -2138,7 +2280,7 @@ class WhisperCppWorker(BaseWhisperWorker):
                         "-f",
                         str(wav_path),
                         "-l",
-                        "auto",
+                        self.language,
                     ]
                 )
                 if self.device_pref == "cpu":
@@ -2306,9 +2448,18 @@ class WhisperCppWorker(BaseWhisperWorker):
                     self.status_update.emit("No speech detected (SRT not written)")
                     return
 
+                if self.srt_mode == "none":
+                    self.done.emit(len(collected), "memory only (auto-export off)")
+                    return
                 try:
-                    out_srt, embedded = export_subtitles_and_embed(self.media_path, collected)
-                    label = f"{out_srt.name} + {embedded.name}" if embedded else out_srt.name
+                    out_srt, embedded = export_subtitles_and_embed(
+                        self.media_path,
+                        collected,
+                        srt_mode=self.srt_mode,
+                        embed_mode=self.embed_mode,
+                        fallback_dir=self.fallback_dir,
+                    )
+                    label = f"{out_srt.name} + {embedded.name}" if (out_srt and embedded) else (out_srt.name if out_srt else "memory only")
                     self.done.emit(len(collected), label)
                 except Exception as exc:
                     self.failed.emit(f"Could not export SRT: {exc}")
@@ -2325,6 +2476,10 @@ class FasterWhisperWorker(BaseWhisperWorker):
         device_pref: str,
         model_cache: dict,
         model_lock: threading.Lock,
+        language: str = "auto",
+        srt_mode: str = "same_or_fallback",
+        embed_mode: str = "embed_suffix",
+        fallback_dir: Path | None = None,
     ) -> None:
         super().__init__()
         self.media_path = media_path
@@ -2332,6 +2487,10 @@ class FasterWhisperWorker(BaseWhisperWorker):
         self.device_pref = device_pref
         self.model_cache = model_cache
         self.model_lock = model_lock
+        self.language = language or "auto"
+        self.srt_mode = srt_mode
+        self.embed_mode = embed_mode
+        self.fallback_dir = fallback_dir
 
     def _get_model(self):
         key = (self.model_size, self.device_pref)
@@ -2388,10 +2547,12 @@ class FasterWhisperWorker(BaseWhisperWorker):
                 mon_thread.start()
 
                 self.status_update.emit("Transcribing via faster-whisper...")
+                lang_arg = None if self.language == "auto" else self.language
                 segments, _ = model.transcribe(
                     str(self.media_path),
                     beam_size=5,
                     vad_filter=True,
+                    language=lang_arg,
                 )
 
                 collected: list[Cue] = []
@@ -2415,9 +2576,18 @@ class FasterWhisperWorker(BaseWhisperWorker):
                     self.status_update.emit("No speech detected (SRT not written)")
                     return
 
+                if self.srt_mode == "none":
+                    self.done.emit(len(collected), "memory only (auto-export off)")
+                    return
                 try:
-                    out_srt, embedded = export_subtitles_and_embed(self.media_path, collected)
-                    out_label = f"{out_srt.name} + {embedded.name}" if embedded else out_srt.name
+                    out_srt, embedded = export_subtitles_and_embed(
+                        self.media_path,
+                        collected,
+                        srt_mode=self.srt_mode,
+                        embed_mode=self.embed_mode,
+                        fallback_dir=self.fallback_dir,
+                    )
+                    out_label = f"{out_srt.name} + {embedded.name}" if (out_srt and embedded) else (out_srt.name if out_srt else "memory only")
                     self.done.emit(len(collected), out_label)
                 except Exception as exc:
                     self.failed.emit(f"Could not export SRT: {exc}")
@@ -2426,6 +2596,425 @@ class FasterWhisperWorker(BaseWhisperWorker):
                 self.failed.emit(str(exc))
         finally:
             stop_monitor.set()
+
+
+class SettingsDialog(QDialog):
+    """Tabbed preferences dialog for playback, export/directories, Whisper, and hotkeys."""
+
+    settings_applied = pyqtSignal(dict)
+
+    def __init__(self, cfg: dict, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Settings — SRT MPV Player")
+        self.setWindowIcon(load_app_icon())
+        self.resize(660, 520)
+        self.setMinimumSize(560, 440)
+
+        self._hotkey_edits: dict[str, QKeySequenceEdit] = {}
+        self._build_ui(cfg)
+        self._check_hotkey_conflicts()
+
+    def _browse_dir(self, target: QLineEdit, title: str) -> None:
+        start = str(Path(target.text().strip() or str(Path.home())).expanduser())
+        chosen = QFileDialog.getExistingDirectory(self, title, start)
+        if chosen:
+            target.setText(chosen)
+
+    def _browse_file(self, target: QLineEdit, title: str, flt: str) -> None:
+        start = str(Path(target.text().strip()).expanduser().parent) if target.text().strip() else str(Path.home())
+        chosen, _ = QFileDialog.getOpenFileName(self, title, start, flt)
+        if chosen:
+            target.setText(chosen)
+
+    def _make_path_row(self, value: str, placeholder: str, browse_cb) -> tuple[QWidget, QLineEdit]:
+        row = QWidget()
+        h = QHBoxLayout(row)
+        h.setContentsMargins(0, 0, 0, 0)
+        h.setSpacing(6)
+        edit = QLineEdit(value)
+        edit.setPlaceholderText(placeholder)
+        edit.setClearButtonEnabled(True)
+        btn = QPushButton("Browse...")
+        btn.setFixedWidth(84)
+        btn.clicked.connect(lambda: browse_cb(edit))
+        h.addWidget(edit, stretch=1)
+        h.addWidget(btn)
+        return row, edit
+
+    def _build_ui(self, cfg: dict) -> None:
+        root = QVBoxLayout(self)
+        root.setContentsMargins(12, 12, 12, 12)
+        root.setSpacing(10)
+
+        self.tabs = QTabWidget()
+        root.addWidget(self.tabs, stretch=1)
+
+        # --- Tab 1: General & Playback ---
+        tab_gen = QWidget()
+        gen_v = QVBoxLayout(tab_gen)
+        gen_v.setContentsMargins(12, 12, 12, 12)
+        gen_v.setSpacing(12)
+
+        grp_play = QGroupBox("Playback && Display")
+        form_play = QFormLayout(grp_play)
+        form_play.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_play.setSpacing(8)
+
+        self.hwdec_combo = QComboBox()
+        self.hwdec_combo.setEditable(True)
+        for m in ("auto-copy", "vaapi-copy", "vaapi", "vulkan-copy", "no"):
+            self.hwdec_combo.addItem(m)
+        self.hwdec_combo.setCurrentText(str(cfg["hwdec"]))
+        form_play.addRow("Hardware decoding (mpv):", self.hwdec_combo)
+
+        self.seek_step_spin = QSpinBox()
+        self.seek_step_spin.setRange(1, 60)
+        self.seek_step_spin.setSuffix(" s")
+        self.seek_step_spin.setValue(int(cfg["seek_step_sec"]))
+        form_play.addRow("Seek step (Left / Right):", self.seek_step_spin)
+
+        self.offset_step_spin = QSpinBox()
+        self.offset_step_spin.setRange(10, 1000)
+        self.offset_step_spin.setSingleStep(25)
+        self.offset_step_spin.setSuffix(" ms")
+        self.offset_step_spin.setValue(int(cfg["offset_step_ms"]))
+        form_play.addRow("Subtitle offset step:", self.offset_step_spin)
+
+        self.font_px_spin = QSpinBox()
+        self.font_px_spin.setRange(14, 48)
+        self.font_px_spin.setSuffix(" px")
+        self.font_px_spin.setValue(int(cfg["sub_font_px"]))
+        form_play.addRow("Subtitle font size:", self.font_px_spin)
+
+        self.audio_shot_combo = QComboBox()
+        self.audio_shot_combo.setEditable(True)
+        for res in ("1920x1080", "2560x1440", "1280x720", "1080x1080"):
+            self.audio_shot_combo.addItem(res)
+        self.audio_shot_combo.setCurrentText(str(cfg["audio_shot_size"]))
+        form_play.addRow("Audio screenshot size:", self.audio_shot_combo)
+        gen_v.addWidget(grp_play)
+
+        grp_beh = QGroupBox("Behavior && Privacy")
+        beh_v = QVBoxLayout(grp_beh)
+        beh_v.setSpacing(6)
+        self.chk_keep_top = QCheckBox("Keep window on top while playing")
+        self.chk_keep_top.setChecked(bool(cfg["keep_on_top_playing"]))
+        self.chk_waveform = QCheckBox("Show audio waveform background (audio-only files)")
+        self.chk_waveform.setChecked(bool(cfg["show_waveform"]))
+        self.chk_burn_subs = QCheckBox("Burn active subtitles into video screenshots")
+        self.chk_burn_subs.setChecked(bool(cfg["burn_subs_screenshot"]))
+        self.chk_copy_clip = QCheckBox("Copy screenshots directly to clipboard")
+        self.chk_copy_clip.setChecked(bool(cfg["copy_screenshot_clipboard"]))
+        self.chk_strip_meta = QCheckBox("Strip ancillary PNG metadata chunks from screenshots")
+        self.chk_strip_meta.setChecked(bool(cfg["strip_png_metadata"]))
+        self.chk_invert_gest = QCheckBox("Invert two-finger trackpad scrub / volume direction")
+        self.chk_invert_gest.setChecked(bool(cfg["invert_gestures"]))
+        for chk in (
+            self.chk_keep_top,
+            self.chk_waveform,
+            self.chk_burn_subs,
+            self.chk_copy_clip,
+            self.chk_strip_meta,
+            self.chk_invert_gest,
+        ):
+            beh_v.addWidget(chk)
+        gen_v.addWidget(grp_beh)
+        gen_v.addStretch(1)
+        self.tabs.addTab(tab_gen, "General")
+
+        # --- Tab 2: Export & Directories ---
+        tab_exp = QWidget()
+        exp_v = QVBoxLayout(tab_exp)
+        exp_v.setContentsMargins(12, 12, 12, 12)
+        exp_v.setSpacing(12)
+
+        grp_dirs = QGroupBox("Directories")
+        form_dirs = QFormLayout(grp_dirs)
+        form_dirs.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_dirs.setSpacing(8)
+
+        shot_row, self.screenshots_dir_edit = self._make_path_row(
+            str(cfg["screenshots_dir"]),
+            str(Path.home() / "Pictures" / "Screenshots"),
+            lambda e: self._browse_dir(e, "Select Screenshots Directory"),
+        )
+        form_dirs.addRow("Screenshots folder:", shot_row)
+
+        sub_row, self.subtitled_dir_edit = self._make_path_row(
+            str(cfg["subtitled_dir"]),
+            str(Path.home() / "Videos" / "Subtitled"),
+            lambda e: self._browse_dir(e, "Select Subtitled Fallback Directory"),
+        )
+        form_dirs.addRow("Subtitled fallback folder:", sub_row)
+        exp_v.addWidget(grp_dirs)
+
+        grp_exp = QGroupBox("Subtitle Export && Embedding")
+        form_exp = QFormLayout(grp_exp)
+        form_exp.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_exp.setSpacing(8)
+
+        self.srt_mode_combo = QComboBox()
+        for code, label in SRT_EXPORT_MODES:
+            self.srt_mode_combo.addItem(label, code)
+        idx_srt = self.srt_mode_combo.findData(cfg["srt_export_mode"])
+        self.srt_mode_combo.setCurrentIndex(max(0, idx_srt))
+        form_exp.addRow("SRT auto-export:", self.srt_mode_combo)
+
+        self.embed_mode_combo = QComboBox()
+        for code, label in VIDEO_EMBED_MODES:
+            self.embed_mode_combo.addItem(label, code)
+        idx_emb = self.embed_mode_combo.findData(cfg["video_embed_mode"])
+        self.embed_mode_combo.setCurrentIndex(max(0, idx_emb))
+        form_exp.addRow("Video embedding:", self.embed_mode_combo)
+
+        self.chk_auto_reembed = QCheckBox("Auto-remux video into _subtitled copy after editing embedded subtitles")
+        self.chk_auto_reembed.setChecked(bool(cfg["auto_reembed_edits"]))
+        form_exp.addRow("", self.chk_auto_reembed)
+
+        hint = QLabel("Originals are never overwritten; embedded copies always use the '_subtitled' suffix.")
+        hint.setStyleSheet("color: #8e96a4; font-size: 11px;")
+        hint.setWordWrap(True)
+        form_exp.addRow("", hint)
+        exp_v.addWidget(grp_exp)
+        exp_v.addStretch(1)
+        self.tabs.addTab(tab_exp, "Export && Paths")
+
+        # --- Tab 3: Whisper ---
+        tab_wh = QWidget()
+        wh_v = QVBoxLayout(tab_wh)
+        wh_v.setContentsMargins(12, 12, 12, 12)
+        wh_v.setSpacing(12)
+
+        grp_eng = QGroupBox("Transcription Engine")
+        form_eng = QFormLayout(grp_eng)
+        form_eng.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_eng.setSpacing(8)
+
+        self.backend_combo = QComboBox()
+        for b in ("auto", "whisper-cpp", "faster-whisper"):
+            self.backend_combo.addItem(b)
+        self.backend_combo.setCurrentText(str(cfg["backend"]))
+        form_eng.addRow("Backend:", self.backend_combo)
+
+        self.device_combo = QComboBox()
+        for d in ("auto", "vulkan", "cuda", "rocm", "sycl", "cpu"):
+            self.device_combo.addItem(d)
+        self.device_combo.setCurrentText(str(cfg["device"]))
+        form_eng.addRow("Accelerator device:", self.device_combo)
+
+        self.model_combo = QComboBox()
+        self.model_combo.setEditable(True)
+        for m in ("tiny", "base", "small", "medium", "large-v3-turbo", "large-v3"):
+            self.model_combo.addItem(m)
+        self.model_combo.setCurrentText(str(cfg["model_size"]))
+        form_eng.addRow("Model:", self.model_combo)
+
+        self.lang_combo = QComboBox()
+        self.lang_combo.setEditable(True)
+        for lang in ("auto", "en", "es", "fr", "de", "it", "pt", "ja", "ko", "zh"):
+            self.lang_combo.addItem(lang)
+        self.lang_combo.setCurrentText(str(cfg["whisper_lang"]))
+        form_eng.addRow("Language:", self.lang_combo)
+        wh_v.addWidget(grp_eng)
+
+        grp_ov = QGroupBox("Custom Paths (Optional)")
+        form_ov = QFormLayout(grp_ov)
+        form_ov.setFieldGrowthPolicy(QFormLayout.FieldGrowthPolicy.ExpandingFieldsGrow)
+        form_ov.setSpacing(8)
+
+        cli_row, self.whisper_cli_edit = self._make_path_row(
+            str(cfg["whisper_cli"] or ""),
+            "Auto-detect (~/whisper.cpp/build/bin/whisper-cli)",
+            lambda e: self._browse_file(e, "Select whisper-cli Binary", "All Files (*)"),
+        )
+        form_ov.addRow("whisper-cli binary:", cli_row)
+
+        mod_row, self.whisper_model_edit = self._make_path_row(
+            str(cfg["whisper_model"] or ""),
+            "Auto-detect (~/whisper.cpp/models/ggml-<model>.bin)",
+            lambda e: self._browse_file(e, "Select GGML Model File", "GGML Models (*.bin);;All Files (*)"),
+        )
+        form_ov.addRow("GGML model file:", mod_row)
+        wh_v.addWidget(grp_ov)
+        wh_v.addStretch(1)
+        self.tabs.addTab(tab_wh, "Whisper")
+
+        # --- Tab 4: Hotkeys ---
+        tab_hk = QWidget()
+        hk_v = QVBoxLayout(tab_hk)
+        hk_v.setContentsMargins(12, 12, 12, 12)
+        hk_v.setSpacing(8)
+
+        self.hk_filter = QLineEdit()
+        self.hk_filter.setPlaceholderText("Filter actions or shortcuts...")
+        self.hk_filter.setClearButtonEnabled(True)
+        self.hk_filter.textChanged.connect(self._filter_hotkeys)
+        hk_v.addWidget(self.hk_filter)
+
+        self.hk_table = QTableWidget(len(HOTKEY_LABELS), 3)
+        self.hk_table.setHorizontalHeaderLabels(["Action", "Shortcut", ""])
+        self.hk_table.verticalHeader().setVisible(False)
+        self.hk_table.setSelectionMode(QAbstractItemView.SelectionMode.NoSelection)
+        self.hk_table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.hk_table.setAlternatingRowColors(True)
+        header = self.hk_table.horizontalHeader()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        self.hk_table.setColumnWidth(1, 175)
+        self.hk_table.setColumnWidth(2, 40)
+
+        hotkeys = cfg["hotkeys"]
+        for row, (action, label) in enumerate(HOTKEY_LABELS):
+            item = QTableWidgetItem(label)
+            item.setData(Qt.ItemDataRole.UserRole, action)
+            self.hk_table.setItem(row, 0, item)
+
+            seq_edit = QKeySequenceEdit(QKeySequence(hotkeys.get(action, "")))
+            if hasattr(seq_edit, "setMaximumSequenceLength"):
+                seq_edit.setMaximumSequenceLength(1)
+            seq_edit.keySequenceChanged.connect(lambda _seq: self._check_hotkey_conflicts())
+            self._hotkey_edits[action] = seq_edit
+            self.hk_table.setCellWidget(row, 1, seq_edit)
+
+            clr_btn = QPushButton("×")
+            clr_btn.setToolTip("Clear shortcut")
+            clr_btn.setFixedWidth(30)
+            clr_btn.clicked.connect(lambda _checked=False, ed=seq_edit: ed.clear())
+            self.hk_table.setCellWidget(row, 2, clr_btn)
+            self.hk_table.setRowHeight(row, 30)
+
+        hk_v.addWidget(self.hk_table, stretch=1)
+
+        hk_bar = QHBoxLayout()
+        self.hk_conflict_label = QLabel("")
+        self.hk_conflict_label.setStyleSheet("color: #f59e0b; font-size: 11px; font-weight: 600;")
+        self.hk_conflict_label.setWordWrap(True)
+        btn_reset_hk = QPushButton("Reset Hotkeys")
+        btn_reset_hk.clicked.connect(self._reset_hotkeys)
+        hk_bar.addWidget(self.hk_conflict_label, stretch=1)
+        hk_bar.addWidget(btn_reset_hk)
+        hk_v.addLayout(hk_bar)
+        self.tabs.addTab(tab_hk, "Hotkeys")
+
+        # --- Footer ---
+        footer = QHBoxLayout()
+        btn_reset_all = QPushButton("Reset All Defaults")
+        btn_reset_all.clicked.connect(self._reset_all_defaults)
+
+        self.btn_box = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok
+            | QDialogButtonBox.StandardButton.Apply
+            | QDialogButtonBox.StandardButton.Cancel
+        )
+        self.btn_box.accepted.connect(self._on_ok)
+        self.btn_box.rejected.connect(self.reject)
+        apply_btn = self.btn_box.button(QDialogButtonBox.StandardButton.Apply)
+        if apply_btn is not None:
+            apply_btn.clicked.connect(self._on_apply)
+
+        footer.addWidget(btn_reset_all)
+        footer.addStretch(1)
+        footer.addWidget(self.btn_box)
+        root.addLayout(footer)
+
+    def _filter_hotkeys(self, text: str) -> None:
+        needle = text.strip().lower()
+        for row, (action, label) in enumerate(HOTKEY_LABELS):
+            seq = self._hotkey_edits[action].keySequence().toString(QKeySequence.SequenceFormat.PortableText).lower()
+            hide = bool(needle) and needle not in label.lower() and needle not in seq
+            self.hk_table.setRowHidden(row, hide)
+
+    def _check_hotkey_conflicts(self) -> list[str]:
+        seen: dict[str, list[str]] = {}
+        label_map = dict(HOTKEY_LABELS)
+        for action, ed in self._hotkey_edits.items():
+            seq = ed.keySequence().toString(QKeySequence.SequenceFormat.PortableText).strip()
+            if seq:
+                seen.setdefault(seq, []).append(action)
+
+        dup_actions: set[str] = set()
+        msgs: list[str] = []
+        for seq, acts in seen.items():
+            if len(acts) > 1:
+                dup_actions.update(acts)
+                names = ", ".join(label_map[a] for a in acts)
+                msgs.append(f"{seq}: {names}")
+
+        for action, ed in self._hotkey_edits.items():
+            ed.setStyleSheet("border: 1px solid #f59e0b;" if action in dup_actions else "")
+
+        self.hk_conflict_label.setText(f"Duplicate shortcut — {' | '.join(msgs)}" if msgs else "")
+        return msgs
+
+    def _reset_hotkeys(self) -> None:
+        for action, default_seq in DEFAULT_HOTKEYS.items():
+            if action in self._hotkey_edits:
+                self._hotkey_edits[action].setKeySequence(QKeySequence(default_seq))
+        self._check_hotkey_conflicts()
+
+    def _reset_all_defaults(self) -> None:
+        self.hwdec_combo.setCurrentText("auto-copy")
+        self.seek_step_spin.setValue(5)
+        self.offset_step_spin.setValue(100)
+        self.font_px_spin.setValue(23)
+        self.audio_shot_combo.setCurrentText("1920x1080")
+        self.chk_keep_top.setChecked(True)
+        self.chk_waveform.setChecked(True)
+        self.chk_burn_subs.setChecked(True)
+        self.chk_copy_clip.setChecked(True)
+        self.chk_strip_meta.setChecked(True)
+        self.chk_invert_gest.setChecked(False)
+        self.screenshots_dir_edit.setText(str(Path.home() / "Pictures" / "Screenshots"))
+        self.subtitled_dir_edit.setText(str(Path.home() / "Videos" / "Subtitled"))
+        self.srt_mode_combo.setCurrentIndex(0)
+        self.embed_mode_combo.setCurrentIndex(0)
+        self.chk_auto_reembed.setChecked(True)
+        self.backend_combo.setCurrentText("auto")
+        self.device_combo.setCurrentText("auto")
+        self.model_combo.setCurrentText("small")
+        self.lang_combo.setCurrentText("auto")
+        self.whisper_cli_edit.clear()
+        self.whisper_model_edit.clear()
+        self._reset_hotkeys()
+
+    def collect_config(self) -> dict:
+        hotkeys = {
+            action: ed.keySequence().toString(QKeySequence.SequenceFormat.PortableText).strip()
+            for action, ed in self._hotkey_edits.items()
+        }
+        return {
+            "hwdec": self.hwdec_combo.currentText().strip() or "auto-copy",
+            "seek_step_sec": self.seek_step_spin.value(),
+            "offset_step_ms": self.offset_step_spin.value(),
+            "sub_font_px": self.font_px_spin.value(),
+            "audio_shot_size": self.audio_shot_combo.currentText().strip() or "1920x1080",
+            "keep_on_top_playing": self.chk_keep_top.isChecked(),
+            "show_waveform": self.chk_waveform.isChecked(),
+            "burn_subs_screenshot": self.chk_burn_subs.isChecked(),
+            "copy_screenshot_clipboard": self.chk_copy_clip.isChecked(),
+            "strip_png_metadata": self.chk_strip_meta.isChecked(),
+            "invert_gestures": self.chk_invert_gest.isChecked(),
+            "screenshots_dir": self.screenshots_dir_edit.text().strip() or str(Path.home() / "Pictures" / "Screenshots"),
+            "subtitled_dir": self.subtitled_dir_edit.text().strip() or str(Path.home() / "Videos" / "Subtitled"),
+            "srt_export_mode": str(self.srt_mode_combo.currentData()),
+            "video_embed_mode": str(self.embed_mode_combo.currentData()),
+            "auto_reembed_edits": self.chk_auto_reembed.isChecked(),
+            "backend": self.backend_combo.currentText().strip() or "auto",
+            "device": self.device_combo.currentText().strip() or "auto",
+            "model_size": self.model_combo.currentText().strip() or "small",
+            "whisper_lang": self.lang_combo.currentText().strip() or "auto",
+            "whisper_cli": self.whisper_cli_edit.text().strip(),
+            "whisper_model": self.whisper_model_edit.text().strip(),
+            "hotkeys": hotkeys,
+        }
+
+    def _on_apply(self) -> None:
+        self.settings_applied.emit(self.collect_config())
+
+    def _on_ok(self) -> None:
+        self.settings_applied.emit(self.collect_config())
+        self.accept()
 
 
 class SrtMpvPlayer(QMainWindow):
@@ -2443,15 +3032,15 @@ class SrtMpvPlayer(QMainWindow):
     def __init__(
         self,
         initial_file: Path | None = None,
-        backend: str = "auto",
-        model_size: str = "small",
-        device_pref: str = "auto",
-        hwdec: str = "auto-copy",
-        audio_shot_size: tuple[int, int] = (1920, 1080),
+        backend: str | None = None,
+        model_size: str | None = None,
+        device_pref: str | None = None,
+        hwdec: str | None = None,
+        audio_shot_size: str | None = None,
         whisper_cli: Path | None = None,
         whisper_model: Path | None = None,
         force_transcribe: bool = False,
-        invert_gestures: bool = False,
+        invert_gestures: bool | None = None,
     ) -> None:
         super().__init__()
         self.setWindowTitle("SRT MPV Player")
@@ -2461,15 +3050,38 @@ class SrtMpvPlayer(QMainWindow):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.settings = QSettings("srt-mpv-player", "srt-mpv-player")
-        self.backend = backend
-        self.model_size = model_size
-        self.device_pref = device_pref
-        self.hwdec_pref = hwdec
-        self.audio_shot_size = audio_shot_size
-        self.whisper_cli_arg = whisper_cli
-        self.whisper_model_arg = whisper_model
+        self.backend = backend or str(self.settings.value("backend", "auto"))
+        self.model_size = model_size or str(self.settings.value("model_size", "small"))
+        self.device_pref = device_pref or str(self.settings.value("device", "auto"))
+        self.hwdec_pref = hwdec or str(self.settings.value("hwdec", "auto-copy"))
+        self._audio_shot_spec = audio_shot_size or str(self.settings.value("audio_shot_size", "1920x1080"))
+        self.audio_shot_size = parse_resolution(self._audio_shot_spec)
+        saved_cli = str(self.settings.value("whisper_cli", "")).strip()
+        saved_mod = str(self.settings.value("whisper_model", "")).strip()
+        self.whisper_cli_arg = whisper_cli or (Path(saved_cli).expanduser() if saved_cli else None)
+        self.whisper_model_arg = whisper_model or (Path(saved_mod).expanduser() if saved_mod else None)
         self.force_transcribe = force_transcribe
-        self.gesture_sign = -1.0 if invert_gestures else 1.0
+        self._invert_gestures = (
+            invert_gestures
+            if invert_gestures is not None
+            else self.settings.value("invert_gestures", False, type=bool)
+        )
+        self.gesture_sign = -1.0 if self._invert_gestures else 1.0
+
+        self._screenshots_dir = Path(
+            str(self.settings.value("screenshots_dir", str(Path.home() / "Pictures" / "Screenshots")))
+        ).expanduser()
+        self._subtitled_dir = Path(
+            str(self.settings.value("subtitled_dir", str(Path.home() / "Videos" / "Subtitled")))
+        ).expanduser()
+        self._srt_export_mode = str(self.settings.value("srt_export_mode", "same_or_fallback"))
+        self._video_embed_mode = str(self.settings.value("video_embed_mode", "embed_suffix"))
+        self._auto_reembed_edits = self.settings.value("auto_reembed_edits", True, type=bool)
+        self._strip_png_metadata = self.settings.value("strip_png_metadata", True, type=bool)
+        self._seek_step_sec = max(1, min(60, int(self.settings.value("seek_step_sec", 5))))
+        self._offset_step_ms = max(10, min(1000, int(self.settings.value("offset_step_ms", 100))))
+        self._whisper_lang = str(self.settings.value("whisper_lang", "auto"))
+        self._hotkeys: dict[str, str] = self._load_hotkeys()
 
         self._pending_load: tuple[Path, bool] | None = (
             (initial_file, force_transcribe) if initial_file is not None else None
@@ -2516,6 +3128,8 @@ class SrtMpvPlayer(QMainWindow):
         self._dragging_slider: bool = False
         self._last_sub_text: str = ""
         self._active_cue_idx: int = -1
+        self._transcript_auto_scroll: bool = True
+        self._programmatic_scroll: bool = False
         self._volume: float = max(0.0, min(1.0, float(self.settings.value("volume", 0.8))))
         self._playback_rate: float = float(self.settings.value("rate", 1.0))
         self._pre_fs_sidebar: bool = self.settings.value("show_transcript", True, type=bool)
@@ -2542,7 +3156,7 @@ class SrtMpvPlayer(QMainWindow):
 
         self.mpv = mpv.MPV(
             vo="libmpv",
-            hwdec=hwdec,
+            hwdec=self.hwdec_pref,
             keep_open="yes",
             idle="yes",
             osc=False,
@@ -2818,6 +3432,8 @@ class SrtMpvPlayer(QMainWindow):
         self.transcript_filter = QLineEdit()
         self.transcript_filter.setPlaceholderText("Filter transcript (Ctrl+F)...")
         self.transcript_filter.setClearButtonEnabled(True)
+        self.transcript_filter.setAcceptDrops(False)
+        self.transcript_filter.installEventFilter(self)
         t_layout.addWidget(self.transcript_filter)
 
         self.transcript_list = QListWidget()
@@ -2825,6 +3441,7 @@ class SrtMpvPlayer(QMainWindow):
         self.transcript_list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.transcript_list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.transcript_list.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.transcript_list.setAcceptDrops(False)
         self.transcript_list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.transcript_list.setStyleSheet(
             "QListWidget { background-color: #161616; color: #d8d8d8; border: 1px solid #2a2a2a; "
@@ -2888,6 +3505,7 @@ class SrtMpvPlayer(QMainWindow):
         )
 
         self.render_view.open_requested.connect(self._open_dialog)
+        self.render_view.settings_requested.connect(self.open_settings_dialog)
         self.render_view.transcribe_requested.connect(self._manual_transcribe)
         self.render_view.screenshot_requested.connect(self.save_screenshot)
         self.render_view.fullscreen_requested.connect(self.toggle_fullscreen)
@@ -2909,6 +3527,7 @@ class SrtMpvPlayer(QMainWindow):
         self._screenshot_done.connect(self._on_screenshot_done)
 
         self.transcript_list.itemClicked.connect(self._on_transcript_click)
+        self.transcript_list.verticalScrollBar().valueChanged.connect(self._on_transcript_scrolled)
         self.transcript_list.itemDoubleClicked.connect(self._begin_inline_edit)
         self.transcript_list.customContextMenuRequested.connect(self._on_transcript_menu)
         self.transcript_filter.textChanged.connect(lambda _: self._filter_timer.start())
@@ -2921,18 +3540,152 @@ class SrtMpvPlayer(QMainWindow):
 
         self.vol_slider.valueChanged.connect(lambda v: self.set_volume(v / 100.0))
 
+    def _load_hotkeys(self) -> dict[str, str]:
+        hk: dict[str, str] = {}
+        for action, default_seq in DEFAULT_HOTKEYS.items():
+            val = self.settings.value(f"hotkeys/{action}", None)
+            hk[action] = default_seq if val is None else str(val).strip()
+        return hk
+
+    def _hotkey_label(self, action: str) -> str:
+        return self._hotkeys.get(action, "") or "Unbound"
+
     def _bind_shortcuts(self) -> None:
-        QShortcut(QKeySequence("Ctrl+O"), self, self._open_dialog)
-        QShortcut(QKeySequence("Ctrl+F"), self, self._focus_transcript_filter)
-        QShortcut(QKeySequence("Ctrl+C"), self, self._copy_active_subtitle)
-        QShortcut(QKeySequence("Ctrl+Z"), self, self._undo_inline_edit)
-        QShortcut(QKeySequence("Ctrl+Shift+Z"), self, self._redo_inline_edit)
-        QShortcut(QKeySequence("Ctrl+Y"), self, self._redo_inline_edit)
-        QShortcut(QKeySequence("F2"), self, self._edit_current_cue)
-        QShortcut(QKeySequence("Ctrl+Left"), self, lambda: self.step_frame(forward=False))
-        QShortcut(QKeySequence("Ctrl+Right"), self, lambda: self.step_frame(forward=True))
-        QShortcut(QKeySequence("Alt+Left"), self, lambda: self.jump_cue(-1))
-        QShortcut(QKeySequence("Alt+Right"), self, lambda: self.jump_cue(1))
+        self._refresh_hotkey_tooltips()
+
+    def _refresh_hotkey_tooltips(self) -> None:
+        self.btn_play.setToolTip(f"Play / Pause ({self._hotkey_label('play_pause')})")
+        self.btn_prev_cue.setToolTip(f"Previous subtitle cue ({self._hotkey_label('prev_cue')})")
+        self.btn_next_cue.setToolTip(f"Next subtitle cue ({self._hotkey_label('next_cue')})")
+        self.btn_frame_back.setToolTip(f"Step backward 1 frame ({self._hotkey_label('frame_back')})")
+        self.btn_frame_fwd.setToolTip(f"Step forward 1 frame ({self._hotkey_label('frame_fwd')})")
+        self.btn_loop_a.setToolTip(f"Set A-B loop start ({self._hotkey_label('toggle_ab_loop')})")
+        self.btn_loop_b.setToolTip(f"Set A-B loop end / clear ({self._hotkey_label('toggle_ab_loop')})")
+        self.btn_transcript.setToolTip(
+            f"Toggle transcript sidebar — double-click row to edit ({self._hotkey_label('toggle_sidebar')})"
+        )
+        self.btn_mute.setToolTip(f"Mute / Unmute ({self._hotkey_label('toggle_mute')})")
+        self.rate_combo.setToolTip(
+            f"Playback speed ({self._hotkey_label('speed_down')} / {self._hotkey_label('speed_up')})"
+        )
+        self.offset_label.setToolTip(
+            f"Subtitle sync offset ({self._hotkey_label('offset_back')} / {self._hotkey_label('offset_fwd')})"
+        )
+        self.transcript_filter.setPlaceholderText(
+            f"Filter transcript ({self._hotkey_label('filter_transcript')})..."
+        )
+
+    def _current_settings_dict(self) -> dict:
+        return {
+            "hwdec": self.hwdec_pref,
+            "seek_step_sec": self._seek_step_sec,
+            "offset_step_ms": self._offset_step_ms,
+            "sub_font_px": self._sub_font_px,
+            "audio_shot_size": self._audio_shot_spec,
+            "keep_on_top_playing": self._keep_on_top_playing,
+            "show_waveform": self._show_waveform,
+            "burn_subs_screenshot": self._burn_subs_screenshot,
+            "copy_screenshot_clipboard": self._copy_screenshot_clipboard,
+            "strip_png_metadata": self._strip_png_metadata,
+            "invert_gestures": self._invert_gestures,
+            "screenshots_dir": str(self._screenshots_dir),
+            "subtitled_dir": str(self._subtitled_dir),
+            "srt_export_mode": self._srt_export_mode,
+            "video_embed_mode": self._video_embed_mode,
+            "auto_reembed_edits": self._auto_reembed_edits,
+            "backend": self.backend,
+            "device": self.device_pref,
+            "model_size": self.model_size,
+            "whisper_lang": self._whisper_lang,
+            "whisper_cli": str(self.whisper_cli_arg) if self.whisper_cli_arg else "",
+            "whisper_model": str(self.whisper_model_arg) if self.whisper_model_arg else "",
+            "hotkeys": dict(self._hotkeys),
+        }
+
+    def open_settings_dialog(self) -> None:
+        dlg = SettingsDialog(self._current_settings_dict(), self)
+        dlg.settings_applied.connect(self._apply_settings)
+        dlg.exec()
+
+    def _apply_settings(self, cfg: dict) -> None:
+        old_hwdec = self.hwdec_pref
+        self.hwdec_pref = cfg["hwdec"]
+        self._seek_step_sec = int(cfg["seek_step_sec"])
+        self._offset_step_ms = int(cfg["offset_step_ms"])
+        self._sub_font_px = int(cfg["sub_font_px"])
+        self.render_view.set_font_px(self._sub_font_px)
+
+        self._audio_shot_spec = cfg["audio_shot_size"]
+        self.audio_shot_size = parse_resolution(self._audio_shot_spec)
+
+        self._keep_on_top_playing = bool(cfg["keep_on_top_playing"])
+        self._update_keep_above()
+
+        wave = bool(cfg["show_waveform"])
+        if wave != self._show_waveform:
+            self._show_waveform = wave
+            self.seek_slider.set_show_waveform(wave)
+            self.render_view.set_show_waveform(wave)
+            if wave and self.current_media is not None and not self.render_view.has_video() and not self._waveform_peaks:
+                self._start_waveform(self.current_media)
+
+        self._burn_subs_screenshot = bool(cfg["burn_subs_screenshot"])
+        self._copy_screenshot_clipboard = bool(cfg["copy_screenshot_clipboard"])
+        self._strip_png_metadata = bool(cfg["strip_png_metadata"])
+        self._invert_gestures = bool(cfg["invert_gestures"])
+        self.gesture_sign = -1.0 if self._invert_gestures else 1.0
+
+        self._screenshots_dir = Path(cfg["screenshots_dir"]).expanduser()
+        self._subtitled_dir = Path(cfg["subtitled_dir"]).expanduser()
+        self._srt_export_mode = cfg["srt_export_mode"]
+        self._video_embed_mode = cfg["video_embed_mode"]
+        self._auto_reembed_edits = bool(cfg["auto_reembed_edits"])
+
+        self.backend = cfg["backend"]
+        self.device_pref = cfg["device"]
+        self.model_size = cfg["model_size"]
+        self._whisper_lang = cfg["whisper_lang"]
+        self.whisper_cli_arg = Path(cfg["whisper_cli"]).expanduser() if cfg["whisper_cli"] else None
+        self.whisper_model_arg = Path(cfg["whisper_model"]).expanduser() if cfg["whisper_model"] else None
+
+        self._hotkeys = dict(cfg["hotkeys"])
+        self._refresh_hotkey_tooltips()
+
+        if self.hwdec_pref != old_hwdec:
+            try:
+                self.mpv.hwdec = self.hwdec_pref
+                QTimer.singleShot(250, self._poll_hwdec)
+            except Exception:
+                pass
+
+        self._persist_settings()
+        self._show_hud("Settings saved")
+
+    def _persist_settings(self) -> None:
+        self.settings.setValue("hwdec", self.hwdec_pref)
+        self.settings.setValue("seek_step_sec", self._seek_step_sec)
+        self.settings.setValue("offset_step_ms", self._offset_step_ms)
+        self.settings.setValue("sub_font_px", self._sub_font_px)
+        self.settings.setValue("audio_shot_size", self._audio_shot_spec)
+        self.settings.setValue("keep_on_top_playing", self._keep_on_top_playing)
+        self.settings.setValue("show_waveform", self._show_waveform)
+        self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
+        self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
+        self.settings.setValue("strip_png_metadata", self._strip_png_metadata)
+        self.settings.setValue("invert_gestures", self._invert_gestures)
+        self.settings.setValue("screenshots_dir", str(self._screenshots_dir))
+        self.settings.setValue("subtitled_dir", str(self._subtitled_dir))
+        self.settings.setValue("srt_export_mode", self._srt_export_mode)
+        self.settings.setValue("video_embed_mode", self._video_embed_mode)
+        self.settings.setValue("auto_reembed_edits", self._auto_reembed_edits)
+        self.settings.setValue("backend", self.backend)
+        self.settings.setValue("device", self.device_pref)
+        self.settings.setValue("model_size", self.model_size)
+        self.settings.setValue("whisper_lang", self._whisper_lang)
+        self.settings.setValue("whisper_cli", str(self.whisper_cli_arg) if self.whisper_cli_arg else "")
+        self.settings.setValue("whisper_model", str(self.whisper_model_arg) if self.whisper_model_arg else "")
+        for action, seq in self._hotkeys.items():
+            self.settings.setValue(f"hotkeys/{action}", seq)
 
     def _update_time_label(self, cur_ms: int, tot_ms: int) -> None:
         text = f"{fmt_time(cur_ms)} / {fmt_time(tot_ms)}"
@@ -3011,6 +3764,16 @@ class SrtMpvPlayer(QMainWindow):
                     anchor, self._hover_preview_for_ms(pos_ms), pm, True
                 )
 
+    def _event_matches_action(self, event: QKeyEvent, action: str) -> bool:
+        seq_str = self._hotkeys.get(action, "").strip()
+        if not seq_str:
+            return False
+        target = QKeySequence(seq_str)
+        for s in event_to_keyseqs(event):
+            if s.matches(target) == QKeySequence.SequenceMatch.ExactMatch:
+                return True
+        return False
+
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
         if obj is self.inline_editor and event.type() == QEvent.Type.KeyPress:
             key = event.key()
@@ -3020,6 +3783,21 @@ class SrtMpvPlayer(QMainWindow):
             if key == Qt.Key.Key_Escape:
                 self._cancel_inline_edit()
                 return True
+        elif obj is self.transcript_filter and event.type() == QEvent.Type.KeyPress:
+            if event.key() == Qt.Key.Key_Escape:
+                self.transcript_filter.clearFocus()
+                self.setFocus()
+                return True
+            if event.modifiers() & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
+                if self._event_matches_action(event, "filter_transcript"):
+                    self.transcript_filter.selectAll()
+                    return True
+                if self._event_matches_action(event, "open_settings"):
+                    self.open_settings_dialog()
+                    return True
+                if self._event_matches_action(event, "open_file"):
+                    self._open_dialog()
+                    return True
         return super().eventFilter(obj, event)
 
     def _edit_current_cue(self) -> None:
@@ -3068,7 +3846,8 @@ class SrtMpvPlayer(QMainWindow):
 
         def _worker() -> None:
             try:
-                _srt, emb = export_subtitles_and_embed(media, cues_copy)
+                mode = "same_or_fallback" if self._srt_export_mode == "none" else self._srt_export_mode
+                _srt, emb = export_subtitles_and_embed(media, cues_copy, srt_mode=mode, embed_mode="embed_suffix", fallback_dir=self._subtitled_dir)
                 self._reembed_done.emit(emb.name if emb else _srt.name, True)
             except Exception as exc:
                 self._reembed_done.emit(str(exc), False)
@@ -3111,6 +3890,7 @@ class SrtMpvPlayer(QMainWindow):
             item.setText(self._format_cue_item(self.cues[row]))
             self.transcript_list.setCurrentRow(row)
         self._last_sub_text = ""
+        self._transcript_auto_scroll = True
         self._sync_subtitle()
         self._save_cues_to_srt()
 
@@ -3171,7 +3951,10 @@ class SrtMpvPlayer(QMainWindow):
             return
         target = self._srt_path
         if target is None and self.current_media is not None:
-            target = self.current_media.with_suffix(".srt")
+            if self._srt_export_mode == "always_fallback":
+                target = fallback_subtitled_dir(self._subtitled_dir) / f"{self.current_media.stem}.srt"
+            else:
+                target = self.current_media.with_suffix(".srt")
         if target is None:
             return
         try:
@@ -3182,7 +3965,7 @@ class SrtMpvPlayer(QMainWindow):
         except OSError:
             if self.current_media is None:
                 return
-            fb = fallback_subtitled_dir() / f"{self.current_media.stem}.srt"
+            fb = fallback_subtitled_dir(self._subtitled_dir) / f"{self.current_media.stem}.srt"
             try:
                 write_srt_atomic(fb, self.cues)
                 self._srt_path = fb
@@ -3607,7 +4390,7 @@ class SrtMpvPlayer(QMainWindow):
         return True
 
     def _next_screenshot_path(self) -> Path:
-        target_dir = Path.home() / "Pictures" / "Screenshots"
+        target_dir = self._screenshots_dir.expanduser()
         target_dir.mkdir(parents=True, exist_ok=True)
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:-3]
         out_path = target_dir / f"shot_{stamp}.png"
@@ -3628,9 +4411,11 @@ class SrtMpvPlayer(QMainWindow):
             card = render_audio_subtitle_card(sub_text, self.render_view.font(), self.audio_shot_size)
             self._copy_image_to_clipboard(card)
 
+            do_strip = self._strip_png_metadata
+
             def _save_card(image: QImage, path: Path) -> None:
                 ok = image.save(str(path), "PNG")
-                if ok:
+                if ok and do_strip:
                     strip_png_metadata(path)
                 self._screenshot_done.emit(str(path), ok, False)
 
@@ -3647,18 +4432,20 @@ class SrtMpvPlayer(QMainWindow):
             else (self.render_view.active_subtitle() if self._burn_subs_screenshot else "")
         )
 
+        do_strip = self._strip_png_metadata
+
         def _capture_worker() -> None:
             try:
                 if use_mpv_sub_burn:
                     self.mpv.command("screenshot-to-file", str(out_path), "subtitles")
                     ok = out_path.is_file()
-                    if ok:
+                    if ok and do_strip:
                         strip_png_metadata(out_path)
                     self._screenshot_done.emit(str(out_path), ok, True)
                 elif not active_sub:
                     self.mpv.command("screenshot-to-file", str(out_path), "video")
                     ok = out_path.is_file()
-                    if ok:
+                    if ok and do_strip:
                         strip_png_metadata(out_path)
                     self._screenshot_done.emit(str(out_path), ok, True)
                 else:
@@ -3686,9 +4473,11 @@ class SrtMpvPlayer(QMainWindow):
         burned = burn_subtitle_onto_image(img, text, self.render_view.font())
         self._copy_image_to_clipboard(burned)
 
+        do_strip = self._strip_png_metadata
+
         def _save_worker(image: QImage, path: Path) -> None:
             ok = image.save(str(path), "PNG")
-            if ok:
+            if ok and do_strip:
                 strip_png_metadata(path)
             self._screenshot_done.emit(str(path), ok, False)
 
@@ -3706,68 +4495,83 @@ class SrtMpvPlayer(QMainWindow):
         self._show_hud(f"Saved & copied: {out_path.name}" if copied else f"Saved: {out_path.name}")
 
     def keyPressEvent(self, event: QKeyEvent) -> None:
-        if self.inline_editor.isVisible():
+        if self.inline_editor.isVisible() or self.focusWidget() is self.transcript_filter:
             super().keyPressEvent(event)
             return
-        if self.focusWidget() is self.transcript_filter:
-            if event.key() == Qt.Key.Key_Escape:
-                self.transcript_filter.clearFocus()
-                self.setFocus()
+
+        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
+            self.showNormal()
+            event.accept()
+            return
+
+        seqs = event_to_keyseqs(event)
+        if not seqs:
+            super().keyPressEvent(event)
+            return
+
+        actions = {
+            "play_pause": self.toggle_play,
+            "seek_back": lambda: self.seek_relative(-self._seek_step_sec * 1000),
+            "seek_fwd": lambda: self.seek_relative(self._seek_step_sec * 1000),
+            "frame_back": lambda: self.step_frame(forward=False),
+            "frame_fwd": lambda: self.step_frame(forward=True),
+            "prev_cue": lambda: self.jump_cue(-1),
+            "next_cue": lambda: self.jump_cue(1),
+            "offset_back": lambda: self.adjust_offset(-self._offset_step_ms),
+            "offset_fwd": lambda: self.adjust_offset(self._offset_step_ms),
+            "toggle_subs": self.toggle_subtitles,
+            "toggle_sidebar": lambda: self.btn_transcript.setChecked(not self.btn_transcript.isChecked()),
+            "toggle_mute": self.toggle_mute,
+            "toggle_keep_top": self.toggle_keep_on_top,
+            "toggle_ab_loop": self.toggle_ab_loop,
+            "screenshot": self.save_screenshot,
+            "fullscreen": self.toggle_fullscreen,
+            "fs_controls": self._toggle_fs_controls,
+            "speed_down": lambda: self._step_playback_rate(-1),
+            "speed_up": lambda: self._step_playback_rate(1),
+            "font_up": lambda: self._adjust_font_size(2),
+            "font_down": lambda: self._adjust_font_size(-2),
+            "open_file": self._open_dialog,
+            "filter_transcript": self._focus_transcript_filter,
+            "copy_subtitle": self._copy_active_subtitle,
+            "edit_cue": self._edit_current_cue,
+            "undo_edit": self._undo_inline_edit,
+            "redo_edit": self._redo_inline_edit,
+            "open_settings": self.open_settings_dialog,
+        }
+
+        for act_name, handler in actions.items():
+            bound = self._hotkeys.get(act_name, "").strip()
+            if not bound:
+                continue
+            target = QKeySequence(bound)
+            if any(s.matches(target) == QKeySequence.SequenceMatch.ExactMatch for s in seqs):
+                handler()
                 event.accept()
                 return
-            super().keyPressEvent(event)
-            return
 
-        key = event.key()
-        mods = event.modifiers()
-        if mods & (Qt.KeyboardModifier.ControlModifier | Qt.KeyboardModifier.AltModifier):
-            super().keyPressEvent(event)
-            return
-
-        if key == Qt.Key.Key_Space:
-            self.toggle_play()
-        elif key == Qt.Key.Key_Left:
-            self.seek_relative(-5000)
-        elif key == Qt.Key.Key_Right:
-            self.seek_relative(5000)
-        elif key == Qt.Key.Key_Z:
-            self.adjust_offset(-100)
-        elif key == Qt.Key.Key_X:
-            self.adjust_offset(100)
-        elif key == Qt.Key.Key_T:
-            self.btn_transcript.setChecked(not self.btn_transcript.isChecked())
-        elif key == Qt.Key.Key_V:
-            self.toggle_subtitles()
-        elif key == Qt.Key.Key_M:
-            self.toggle_mute()
-        elif key == Qt.Key.Key_K:
-            self.toggle_keep_on_top()
-        elif key == Qt.Key.Key_L:
-            self.toggle_ab_loop()
-        elif key == Qt.Key.Key_S:
-            self.save_screenshot()
-        elif key == Qt.Key.Key_F:
-            self.toggle_fullscreen()
-        elif key == Qt.Key.Key_C and self.isFullScreen():
-            show = not self.controls_bar.isVisible()
-            self.controls_bar.setVisible(show)
-            self.top_bar.setVisible(show)
-            if show:
-                self._fs_hide_timer.start()
-        elif key == Qt.Key.Key_Escape and self.isFullScreen():
-            self.showNormal()
-        elif key == Qt.Key.Key_BracketLeft:
-            self._step_playback_rate(-1)
-        elif key == Qt.Key.Key_BracketRight:
-            self._step_playback_rate(1)
-        elif key in (Qt.Key.Key_Plus, Qt.Key.Key_Equal):
+        # Convenience aliases when defaults are intact
+        if self._hotkeys.get("font_up") == "=" and event.key() == Qt.Key.Key_Plus:
             self._adjust_font_size(2)
-        elif key == Qt.Key.Key_Minus:
-            self._adjust_font_size(-2)
-        else:
-            super().keyPressEvent(event)
+            event.accept()
             return
-        event.accept()
+        if self._hotkeys.get("redo_edit") == "Ctrl+Shift+Z" and any(
+            s.matches(QKeySequence("Ctrl+Y")) == QKeySequence.SequenceMatch.ExactMatch for s in seqs
+        ):
+            self._redo_inline_edit()
+            event.accept()
+            return
+
+        super().keyPressEvent(event)
+
+    def _toggle_fs_controls(self) -> None:
+        if not self.isFullScreen():
+            return
+        show = not self.controls_bar.isVisible()
+        self.controls_bar.setVisible(show)
+        self.top_bar.setVisible(show)
+        if show:
+            self._fs_hide_timer.start()
 
     def _adjust_font_size(self, delta: int) -> None:
         self._sub_font_px = max(14, min(48, self._sub_font_px + delta))
@@ -3823,9 +4627,23 @@ class SrtMpvPlayer(QMainWindow):
         finally:
             self.transcript_list.setUpdatesEnabled(True)
 
+    def _on_transcript_scrolled(self, _value: int) -> None:
+        if self._programmatic_scroll:
+            return
+        if 0 <= self._active_cue_idx < self.transcript_list.count():
+            item = self.transcript_list.item(self._active_cue_idx)
+            if item is not None:
+                rect = self.transcript_list.visualItemRect(item)
+                self._transcript_auto_scroll = (
+                    rect.isValid() and self.transcript_list.viewport().rect().intersects(rect)
+                )
+                return
+        self._transcript_auto_scroll = False
+
     def _on_transcript_click(self, item: QListWidgetItem) -> None:
         idx = self.transcript_list.row(item)
         if 0 <= idx < len(self.cues):
+            self._transcript_auto_scroll = True
             target_ms = max(0, self.cues[idx].start_ms - self.sub_offset_ms)
             self.seek_to(target_ms)
 
@@ -4013,6 +4831,10 @@ class SrtMpvPlayer(QMainWindow):
                 cli_path=cli_path,
                 model_path=model_path,
                 device_pref=self.device_pref,
+                language=self._whisper_lang,
+                srt_mode=self._srt_export_mode,
+                embed_mode=self._video_embed_mode,
+                fallback_dir=self._subtitled_dir,
             )
 
         return FasterWhisperWorker(
@@ -4021,6 +4843,10 @@ class SrtMpvPlayer(QMainWindow):
             device_pref=self.device_pref,
             model_cache=self._model_cache,
             model_lock=self._model_lock,
+            language=self._whisper_lang,
+            srt_mode=self._srt_export_mode,
+            embed_mode=self._video_embed_mode,
+            fallback_dir=self._subtitled_dir,
         )
 
     def _update_transcribe_bar(self) -> None:
@@ -4110,7 +4936,7 @@ class SrtMpvPlayer(QMainWindow):
         self.transcribe_bar.setVisible(False)
         self.seek_slider.set_buffer_value(self.seek_slider.maximum())
         if self.current_media is not None:
-            self._srt_path = find_matching_srt(self.current_media) or self.current_media.with_suffix(".srt")
+            self._srt_path = find_matching_srt(self.current_media, self._subtitled_dir) or self.current_media.with_suffix(".srt")
         self._set_status_detail(f"Saved {count} cues to {srt_label}")
         self._show_hud(f"Saved {srt_label}")
 
@@ -4162,7 +4988,7 @@ class SrtMpvPlayer(QMainWindow):
         if not is_video_ext and self._show_waveform:
             self._start_waveform(self.current_media)
 
-        srt_path = None if force_transcribe else find_matching_srt(self.current_media)
+        srt_path = None if force_transcribe else find_matching_srt(self.current_media, self._subtitled_dir)
         if srt_path:
             self._srt_path = srt_path
             self.cues = parse_srt(srt_path)
@@ -4309,21 +5135,101 @@ class SrtMpvPlayer(QMainWindow):
         if active_idx != self._active_cue_idx and not self.inline_editor.isVisible():
             self._active_cue_idx = active_idx
             if 0 <= active_idx < self.transcript_list.count():
-                self.transcript_list.setCurrentRow(active_idx)
-                item = self.transcript_list.item(active_idx)
-                if item and not item.isHidden() and not self.transcript_list.underMouse():
-                    self.transcript_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+                sb = self.transcript_list.verticalScrollBar()
+                prev_scroll = sb.value()
+                self._programmatic_scroll = True
+                try:
+                    self.transcript_list.setCurrentRow(active_idx)
+                    item = self.transcript_list.item(active_idx)
+                    if (
+                        self._transcript_auto_scroll
+                        and item
+                        and not item.isHidden()
+                        and not self.transcript_list.underMouse()
+                    ):
+                        self.transcript_list.scrollToItem(item, QAbstractItemView.ScrollHint.PositionAtCenter)
+                    else:
+                        sb.setValue(prev_scroll)
+                finally:
+                    self._programmatic_scroll = False
+
+    def load_srt(self, srt_path: Path) -> None:
+        if not srt_path.is_file():
+            self._set_status_detail(f"SRT not found: {srt_path}")
+            return
+
+        self._cancel_inline_edit()
+        self._stop_worker()
+        self._edit_undo_stack.clear()
+        self._edit_redo_stack.clear()
+        self._srt_path = srt_path.resolve()
+        self.cues = parse_srt(self._srt_path)
+        self.cue_starts = [c.start_ms for c in self.cues]
+        self.max_cue_dur = max((c.end_ms - c.start_ms for c in self.cues), default=0)
+        self.sub_offset_ms = 0
+        self.offset_label.setText("0ms")
+        self._last_sub_text = ""
+        self._transcript_auto_scroll = True
+
+        self._embedded_sub_active = False
+        try:
+            self.mpv.sid = "no"
+        except Exception:
+            pass
+        self.render_view.set_show_subtitles(self._show_subtitles)
+
+        self._rebuild_transcript()
+        self._sync_subtitle()
+        self._set_status_detail(f"Loaded {len(self.cues)} cues from {self._srt_path.name}")
+        self._show_hud(f"Loaded: {self._srt_path.name}")
+        self._emit_mpris({"CanGoNext": bool(self.cues), "CanGoPrevious": bool(self.cues)})
+
+    def _classify_dropped_files(self, mime) -> tuple[Path | None, Path | None]:
+        if not mime.hasUrls():
+            return None, None
+        media: Path | None = None
+        srt: Path | None = None
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if not path.is_file():
+                continue
+            ext = path.suffix.lower()
+            if media is None and ext in MEDIA_EXTS:
+                media = path
+            elif srt is None and ext == ".srt":
+                srt = path
+        return media, srt
+
+    def _can_accept_drop(self, mime) -> bool:
+        media, srt = self._classify_dropped_files(mime)
+        return media is not None or (srt is not None and self.current_media is not None)
 
     def dragEnterEvent(self, event: QDragEnterEvent) -> None:
-        if event.mimeData().hasUrls():
+        if self._can_accept_drop(event.mimeData()):
             event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event: QDragMoveEvent) -> None:
+        if self._can_accept_drop(event.mimeData()):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
 
     def dropEvent(self, event: QDropEvent) -> None:
-        for url in event.mimeData().urls():
-            p = Path(url.toLocalFile())
-            if p.suffix.lower() in MEDIA_EXTS:
-                self.load_media(p)
-                return
+        media, srt = self._classify_dropped_files(event.mimeData())
+        if media is not None:
+            event.acceptProposedAction()
+            self.load_media(media)
+            if srt is not None:
+                self.load_srt(srt)
+        elif srt is not None and self.current_media is not None:
+            event.acceptProposedAction()
+            self.load_srt(srt)
+        else:
+            event.ignore()
 
     def closeEvent(self, event: QCloseEvent) -> None:
         self._cancel_inline_edit()
@@ -4337,6 +5243,7 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
         self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
         self.settings.setValue("show_waveform", self._show_waveform)
+        self._persist_settings()
         if not self.isFullScreen():
             self.settings.setValue("geometry", self.saveGeometry())
             self.settings.setValue("splitter_sizes", self.splitter.sizes())
@@ -4395,31 +5302,31 @@ def main() -> None:
     parser.add_argument("file", nargs="?", type=Path, help="Audio or video file to open")
     parser.add_argument(
         "--backend",
-        default="auto",
+        default=None,
         choices=["auto", "whisper-cpp", "faster-whisper"],
-        help="Transcription backend (auto prefers whisper-cpp when binary + GGML model exist)",
+        help="Override transcription backend for this session",
     )
-    parser.add_argument("--model", default="small", help="Model name (e.g. small, medium, large-v3-turbo) or .bin path")
+    parser.add_argument("--model", default=None, help="Override model name or .bin path for this session")
     parser.add_argument(
         "--device",
-        default="auto",
+        default=None,
         choices=["auto", "vulkan", "cuda", "rocm", "sycl", "cpu"],
-        help="Whisper inference device (use cpu to pass -ng to whisper-cli)",
+        help="Override Whisper inference device for this session",
     )
     parser.add_argument(
         "--hwdec",
-        default="auto-copy",
-        help="libmpv hwdec mode (default: auto-copy -> vaapi-copy; alternatives: vaapi, vulkan-copy, no)",
+        default=None,
+        help="Override libmpv hwdec mode for this session (e.g. auto-copy, vaapi, vulkan-copy, no)",
     )
     parser.add_argument(
         "--audio-shot-size",
-        default="1920x1080",
-        help="Resolution for audio-only subtitle screenshots (default: 1920x1080)",
+        default=None,
+        help="Override audio-only subtitle screenshot resolution (e.g. 1920x1080)",
     )
     parser.add_argument("--whisper-cli", type=Path, default=None, help="Path to whisper.cpp whisper-cli binary")
     parser.add_argument("--whisper-model", type=Path, default=None, help="Path to GGML .bin model file")
     parser.add_argument("--force-transcribe", action="store_true", help="Ignore existing .srt and re-transcribe")
-    parser.add_argument("--invert-gestures", action="store_true", help="Invert two-finger scrub/volume direction")
+    parser.add_argument("--invert-gestures", action="store_true", default=None, help="Invert two-finger scrub/volume direction")
     parser.add_argument("--new-instance", action="store_true", help="Always spawn a separate window")
     args = parser.parse_args()
 
@@ -4442,7 +5349,7 @@ def main() -> None:
         model_size=args.model,
         device_pref=args.device,
         hwdec=args.hwdec,
-        audio_shot_size=parse_resolution(args.audio_shot_size),
+        audio_shot_size=args.audio_shot_size,
         whisper_cli=args.whisper_cli,
         whisper_model=args.whisper_model,
         force_transcribe=args.force_transcribe,

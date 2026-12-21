@@ -1,21 +1,24 @@
 # SRT MPV Player (`srt-mpv-player`)
 
-Wayland-native PyQt6 + `libmpv` audio/video player with live GPU-accelerated Whisper transcription, inline SRT typo editing, fast scrub-bar thumbnail previews, metadata-free screenshots, audio waveform visualization, and MPRIS single-instance routing.
+Wayland-native PyQt6 + `libmpv` audio/video player with live GPU-accelerated Whisper transcription, automatic embedded subtitle extraction, inline SRT typo editing, fast scrub-bar thumbnail previews, metadata-free screenshots, audio waveform visualization, configurable settings/hotkeys, and MPRIS single-instance routing.
 
 ---
 
 ## Features
 
 - **Hardware-accelerated playback:** `libmpv` inside an OpenGL 3.3 Core Profile `QOpenGLWidget` (`auto-copy` / `vaapi-copy` by default) with a separate transparent `SubtitleOverlay` so `QPainter` never clobbers the GL framebuffer.
+- **Smart subtitle detection (no redundant transcription):**
+  1. Checks for a matching external `.srt` (in the media directory or Subtitled fallback directory) first.
+  2. If none exists, inspects embedded subtitle tracks: text-based tracks (`srt`, `ass`/`ssa`, `mov_text`, `webvtt`) are extracted via `ffmpeg` to a temporary directory and rendered in sync in the transcript sidebar; bitmap tracks (PGS/VobSub) fall back to native `mpv` rendering.
+  3. Only invokes Whisper when no external or embedded subtitles are found (or when explicitly requested via `--force-transcribe` / right-click **Re-transcribe with Whisper**).
 - **Live GPU transcription & utilization telemetry:** Streams cues from `whisper.cpp` (Vulkan, CUDA, HIP/ROCm, or SYCL) or `faster-whisper`, displaying scrub-bar transcription progress and live `% GPU` / `% CPU` utilization beside the active device in the top bar.
-- **Auto-export & non-destructive video embedding:** Atomically writes `<stem>.srt` next to the media (falling back to `~/Videos/Subtitled/` if the source directory is read-only) and remuxes video files into `<stem>_subtitled.<ext>` with the generated subtitle track marked `default`, leaving the original file untouched.
-- **Inline transcript editor:** Double-click any cue (or press `F2`) to fix typos in-place with automatic `.srt` saving, `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) undo/redo, and on-demand re-embedding via right-click.
+- **Non-destructive export & embedding:** Atomically writes `<stem>.srt` next to the media (falling back to `~/Videos/Subtitled/` if read-only) and optionally remuxes video files into `<stem>_subtitled.<ext>` with the generated track marked `default`, leaving originals untouched.
+- **Inline transcript editor & scroll lock:** Double-click any cue (or press `F2`) to fix typos in-place with automatic `.srt` saving, `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) undo/redo, and debounced auto-remuxing for edited embedded subtitles. Scrolling the sidebar away from the current timestamp locks auto-scroll so playback won't snap you back; clicking a cue or scrolling back to the active line resumes follow mode.
+- **Drag-and-drop media & `.srt` files:** Drop audio/video files anywhere on the window (including the OpenGL render surface and sidebar) to open them. Drop an external `.srt` file onto a playing file to swap subtitles immediately, or drop media + `.srt` together.
 - **Fast scrub-bar hover previews:** Coalesced `ffmpeg` keyframe thumbnails (`scale=240:-2:flags=fast_bilinear`, 160-entry LRU cache) paired with the hovered timestamp and matching subtitle line.
-- **Metadata-free, native-resolution screenshots:** Middle-click (3-finger tap) or press `S` to save stripped PNGs (`shot_YYYYMMDD_HHMMSS_mmm.png`) to `~/Pictures/Screenshots/` and copy them straight to the clipboard (toggleable).
-  - **Video files:** Captured at the video's native source resolution via `mpv` `screenshot-to-file` (with optional burned-in SRT or embedded subtitles).
-  - **Audio-only files:** Rendered as clean, metadata-free quote cards at `--audio-shot-size` (default `1920x1080`).
-  - All ancillary PNG metadata chunks (`tEXt`, `zTXt`, `iTXt`, `eXIf`, `tIME`) are stripped on save.
+- **Metadata-free, native-resolution screenshots:** Middle-click (3-finger tap) or press `S` to save stripped PNGs (`shot_YYYYMMDD_HHMMSS_mmm.png`) to your configured Screenshots directory and copy straight to the clipboard (toggleable). Video screenshots match the source video's native resolution; audio-only files render clean quote cards (default `1920x1080`). Ancillary PNG chunks (`tEXt`, `zTXt`, `iTXt`, `eXIf`, `tIME`) are stripped on save.
 - **Audio waveform background:** Extracts a lightweight 1000 Hz mono peak envelope via `ffmpeg` for audio-only files and renders it behind both the scrub bar and the centered subtitle view (toggleable).
+- **Settings menu (`Right-click → Settings...` / `Ctrl+,`):** Configure hotkeys (with live filter and duplicate conflict highlighting), export behavior, Screenshots/Subtitled directories, playback/seek steps, `hwdec`, privacy toggles, and Whisper engine/model/language defaults—persisted across sessions via `QSettings`.
 - **Minimal MPC-HC / Qute Theater UI:** Slim transport bar with frame-by-frame stepping (`Ctrl+Left` / `Ctrl+Right`), A/B loop markers (`[` / `]` / `L`), wedge volume slider, Wayland `startSystemMove()` window dragging, borderless fullscreen with auto-hide controls, KWin Wayland keep-on-top while playing, custom hicolor icon, and MPRIS single-instance `OpenUri` routing.
 
 ---
@@ -57,7 +60,7 @@ pip install --user --break-system-packages python-mpv
 `whisper.cpp` GPU acceleration is selected at compile time. Clone the repository first:
 
 ```bash
-git clone https://github.com/ggml-org/whisper.cpp ~/whisper.cpp
+git clone [https://github.com/ggml-org/whisper.cpp](https://github.com/ggml-org/whisper.cpp) ~/whisper.cpp
 cd ~/whisper.cpp
 ```
 
@@ -120,42 +123,50 @@ bash ./models/download-ggml-model.sh small
 
 ### 3. Install Binary, Custom Icon & Desktop Entry
 
-Clone this repository and run the included `install.sh` script. It syntax-checks `srt_mpv_player.py`, installs it to `~/.local/bin/srt-mpv-player`, generates the SVG and 256×256 PNG icons in `~/.local/share/icons/hicolor/`, writes the `.desktop` entry with all supported audio/video MIME types, and refreshes the desktop/KDE caches:
+Clone this repository and run the included installer:
 
 ```bash
-git clone https://github.com/<your-username>/srt-mpv-player.git ~/Code/srt-mpv-player
-cd ~/Code/srt-mpv-player
+git clone [https://github.com/cmorche/srt-mpv-player.git](https://github.com/cmorche/srt-mpv-player.git)
+cd srt-mpv-player
 ./install.sh
 ```
 
-> **Note:** On a headless machine without an active Wayland/X11 display server, run `QT_QPA_PLATFORM=offscreen ./install.sh` so the PNG icon rendering step succeeds.
+On a headless machine without a display server, render the PNG icon offscreen:
+```bash
+QT_QPA_PLATFORM=offscreen ./install.sh
+```
 
 Ensure `~/.local/bin` is on your `PATH` (add `export PATH="$HOME/.local/bin:$PATH"` to `~/.bashrc` or `~/.zshrc` if needed).
 
 ---
 
-## Hotkeys & Mouse Controls
+## Default Hotkeys & Mouse Controls
+
+All keyboard shortcuts below can be remapped via **Right-click → Settings… (`Ctrl+,`) → Hotkeys**.
 
 | Input | Action |
 |---|---|
 | `Left-click` video / `Space` | Play / Pause |
 | `Left-drag` video | Move window (Wayland `startSystemMove`) |
-| `Right-click` video | Context menu (Open, Fullscreen, Subtitles, Tracks, Waveform, Burn-in, Clipboard, Screenshot) |
+| `Drag & drop` media / `.srt` | Open media file or load dropped `.srt` onto current media |
+| `Right-click` video | Context menu (Open, Fullscreen, Subtitles, Tracks, Waveform, Burn-in, Clipboard, Screenshot, Settings) |
 | `Middle-click` / 3-finger tap / `S` | Save metadata-free PNG screenshot (+ clipboard) |
 | `2-finger swipe` (H / V) | Scrub timeline / Adjust volume |
-| `Left` / `Right` | Seek ±5 seconds |
+| `Left` / `Right` | Seek backward / forward (default ±5 s, configurable) |
 | `Ctrl+Left` / `Ctrl+Right` | Step backward / forward 1 frame |
 | `Alt+Left` / `Alt+Right` | Jump to previous / next subtitle cue |
-| `Double-click` cue / `F2` | Edit cue inline (auto-saves `.srt`) |
-| `Ctrl+Z` / `Ctrl+Shift+Z` / `Ctrl+Y` | Undo / Redo inline SRT edits |
+| `Double-click` cue / `F2` | Edit cue inline (auto-saves `.srt`, auto-remuxes edited embedded subs) |
+| `Ctrl+Z` / `Ctrl+Shift+Z` (`Ctrl+Y`) | Undo / Redo inline SRT edits |
 | `F` / `Esc` (`C` in fullscreen) | Toggle / Exit fullscreen (peek controls) |
 | `V` / `T` / `M` / `K` / `L` | Subtitles / Sidebar / Mute / Keep-on-top / A-B loop |
-| `z` / `x` / `[` / `]` / `+` / `-` | Sub offset ±100 ms / Speed / Subtitle font size |
-| `Ctrl+O` / `Ctrl+F` / `Ctrl+C` | Open file / Filter transcript / Copy active subtitle |
+| `Z` / `X` / `[` / `]` / `=` (`+`) / `-` | Sub offset (default ±100 ms) / Speed / Subtitle font size |
+| `Ctrl+O` / `Ctrl+F` / `Ctrl+C` / `Ctrl+,` | Open file / Filter transcript / Copy active subtitle / Settings |
 
 ---
 
 ## CLI Flags & Environment Variables
+
+CLI flags override saved Settings for the current launch without overwriting your persisted preferences:
 
 ```bash
 srt-mpv-player video.mp4 --model large-v3-turbo --device vulkan --force-transcribe
