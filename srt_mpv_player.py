@@ -3139,12 +3139,13 @@ class SrtMpvPlayer(QMainWindow):
         self._show_waveform: bool = self.settings.value("show_waveform", True, type=bool)
         self._keep_above_active: bool = False
         self._embedded_sub_active: bool = False
+        self._closing: bool = False
 
         self._gesture_axis: str | None = None
         self._pending_seek_ms: int | None = None
 
         def _mpv_log(loglevel: str, component: str, message: str) -> None:
-            if loglevel not in ("error", "fatal"):
+            if self._closing or loglevel not in ("error", "fatal"):
                 return
             clean = message.strip()
             if not clean:
@@ -3212,28 +3213,33 @@ class SrtMpvPlayer(QMainWindow):
     def _bind_mpv_observers(self) -> None:
         @self.mpv.property_observer("duration")
         def _on_dur(_name, value) -> None:
-            self._mpv_duration_sig.emit(int(round(value * 1000)) if value else 0)
+            if not self._closing:
+                self._mpv_duration_sig.emit(int(round(value * 1000)) if value else 0)
 
         @self.mpv.property_observer("pause")
         def _on_pause(_name, value) -> None:
-            if value is not None:
+            if not self._closing and value is not None:
                 self._mpv_pause_sig.emit(bool(value))
 
         @self.mpv.property_observer("eof-reached")
         def _on_eof(_name, value) -> None:
-            self._mpv_eof_sig.emit(bool(value))
+            if not self._closing:
+                self._mpv_eof_sig.emit(bool(value))
 
         @self.mpv.property_observer("video-params")
         def _on_vparams(_name, value) -> None:
-            self._mpv_video_sig.emit(value is not None)
+            if not self._closing:
+                self._mpv_video_sig.emit(value is not None)
 
         @self.mpv.property_observer("hwdec-current")
         def _on_hwdec(_name, value) -> None:
-            self._mpv_hwdec_sig.emit(str(value or ""))
+            if not self._closing:
+                self._mpv_hwdec_sig.emit(str(value or ""))
 
         @self.mpv.event_callback("file-loaded")
         def _on_file_loaded(_event) -> None:
-            self._mpv_file_loaded_sig.emit()
+            if not self._closing:
+                self._mpv_file_loaded_sig.emit()
 
     def _build_ui(self) -> None:
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
@@ -4178,13 +4184,20 @@ class SrtMpvPlayer(QMainWindow):
             self._show_hud("Loop: OFF")
 
     def current_pos_ms(self) -> int:
-        pos = self.mpv.time_pos
+        if self._closing:
+            return 0
+        try:
+            pos = self.mpv.time_pos
+        except mpv.ShutdownError:
+            return 0
         return max(0, int(round(pos * 1000))) if pos is not None else 0
 
     def is_actively_playing(self) -> bool:
         return self.current_media is not None and not self._paused and not self._eof
 
     def _on_hwdec_changed(self, hwdec: str) -> None:
+        if self._closing:
+            return
         active = hwdec if hwdec and hwdec != "no" else ""
         if active != self._hwdec_active:
             self._hwdec_active = active
@@ -4193,14 +4206,20 @@ class SrtMpvPlayer(QMainWindow):
         self._refresh_status_bar()
 
     def _on_pause_changed(self, paused: bool) -> None:
+        if self._closing:
+            return
         self._paused = paused
         self._refresh_playback_ui()
 
     def _on_eof_changed(self, eof: bool) -> None:
+        if self._closing:
+            return
         self._eof = eof
         self._refresh_playback_ui()
 
     def _refresh_playback_ui(self) -> None:
+        if self._closing:
+            return
         playing = self.is_actively_playing()
         if playing:
             self.btn_play.setIcon(theme_icon("media-playback-pause", QStyle.StandardPixmap.SP_MediaPause))
@@ -5092,6 +5111,8 @@ class SrtMpvPlayer(QMainWindow):
         self._sync_subtitle()
 
     def _on_duration(self, duration_ms: int) -> None:
+        if self._closing:
+            return
         self._duration_ms = duration_ms
         self.seek_slider.setRange(0, duration_ms)
         self._update_time_label(self.current_pos_ms(), duration_ms)
@@ -5103,7 +5124,7 @@ class SrtMpvPlayer(QMainWindow):
         self.seek_to(self.seek_slider.value())
 
     def _sync_subtitle(self) -> None:
-        if self.current_media is None:
+        if self._closing or self.current_media is None:
             return
         pos = self._pending_seek_ms if self._pending_seek_ms is not None else self.current_pos_ms()
         if not self._dragging_slider and self._pending_seek_ms is None:
@@ -5232,6 +5253,16 @@ class SrtMpvPlayer(QMainWindow):
             event.ignore()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._closing = True
+        for timer in (
+            self.sync_timer,
+            self._filter_timer,
+            self._gesture_reset_timer,
+            self._seek_commit_timer,
+            self._hud_clear_timer,
+            self._fs_hide_timer,
+        ):
+            timer.stop()
         self._cancel_inline_edit()
         self.scrub_popup.hide()
         self.settings.setValue("volume", self._volume)
