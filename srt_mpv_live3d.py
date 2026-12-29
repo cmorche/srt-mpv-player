@@ -372,8 +372,9 @@ def load_cached_benchmark(model_path: Path, device_pref: str = "auto") -> dict |
         data = json.loads(BENCH_CACHE_PATH.read_text(encoding="utf-8"))
         if data.get("model") != model_path.name:
             return None
-        pref = (device_pref or "auto").lower()
-        if pref != "auto" and str(data.get("provider", "")).lower() != pref:
+        top_prov = select_ort_providers(device_pref)[0]
+        expected_lbl = _PROVIDER_LABELS.get(top_prov, top_prov)
+        if str(data.get("provider", "")) != expected_lbl:
             return None
         rec = data.get("recommended")
         if isinstance(rec, list) and len(rec) == 2:
@@ -480,16 +481,23 @@ class DepthWorker(QThread):
         self._stop = False
         self._pending: tuple[bytes, int, int] | None = None
         self._busy = False
+        self._paused = False
         self._prev_depth: np.ndarray | None = None
         self._prev_rgb_mean: np.ndarray | None = None
 
+    def set_paused(self, paused: bool) -> None:
+        with self._lock:
+            self._paused = bool(paused)
+            if self._paused:
+                self._pending = None
+
     def is_idle(self) -> bool:
         with self._lock:
-            return not self._busy and self._pending is None
+            return not self._paused and not self._busy and self._pending is None
 
     def submit_frame(self, rgb_bytes: bytes, w: int, h: int) -> bool:
         with self._lock:
-            if self._busy:
+            if self._paused or self._busy:
                 return False
             self._pending = (rgb_bytes, w, h)
             self._busy = True
@@ -1098,6 +1106,7 @@ class Live3DWindow(QMainWindow):
         device_pref: str = "auto",
         hwdec: str = "auto-copy",
         target_fps: float = 15.0,
+        auto_calibrate: bool = False,
     ) -> None:
         super().__init__()
         self.setWindowTitle("SRT MPV Live 3D — Depth-Anything-V2 + GLSL Stereo")
@@ -1155,6 +1164,9 @@ class Live3DWindow(QMainWindow):
         self._tick_timer.setInterval(120)
         self._tick_timer.timeout.connect(self._tick_ui)
         self._tick_timer.start()
+
+        if auto_calibrate:
+            QTimer.singleShot(250, self._on_calibrate_clicked)
 
     def _build_ui(self, depth_w: int, depth_h: int) -> None:
         central = QWidget(self)
@@ -1314,6 +1326,7 @@ class Live3DWindow(QMainWindow):
     def _on_calibrate_clicked(self) -> None:
         if self._calib_worker is not None and self._calib_worker.isRunning():
             return
+        self.depth_worker.set_paused(True)
         self.btn_calibrate.setEnabled(False)
         self.btn_calibrate.setText("Testing...")
         worker = CalibrateWorker(self._model_path, device_pref=self._device_pref, target_fps=self._target_fps)
@@ -1324,6 +1337,7 @@ class Live3DWindow(QMainWindow):
         worker.start()
 
     def _on_calibrate_done(self, res: dict) -> None:
+        self.depth_worker.set_paused(False)
         self.btn_calibrate.setEnabled(True)
         self.btn_calibrate.setText("Calibrate")
         rw, rh = res.get("recommended", [self._depth_w, self._depth_h])
@@ -1334,6 +1348,7 @@ class Live3DWindow(QMainWindow):
         self._show_hud(f"Calibrated ({prov}): {self._depth_w}x{self._depth_h} @ {rfps:.1f} fps")
 
     def _on_calibrate_failed(self, msg: str) -> None:
+        self.depth_worker.set_paused(False)
         self.btn_calibrate.setEnabled(True)
         self.btn_calibrate.setText("Calibrate")
         self._show_hud(msg)
@@ -1522,6 +1537,7 @@ def main() -> None:
     parser.add_argument("--depth-width", type=int, default=None, help="Depth inference width (multiple of 14)")
     parser.add_argument("--depth-height", type=int, default=None, help="Depth inference height (multiple of 14)")
     parser.add_argument("--calibrate", action="store_true", help="Run fresh depth-resolution stress test and save result")
+    parser.add_argument("--no-auto-calibrate", action="store_true", help="Skip automatic first-run calibration when no cache exists")
     parser.add_argument("--target-fps", type=float, default=15.0, help="Target depth FPS for auto-calibration (default: 15)")
     parser.add_argument(
         "--device",
@@ -1533,6 +1549,7 @@ def main() -> None:
     args = parser.parse_args()
 
     depth_w, depth_h = args.depth_width, args.depth_height
+    auto_calibrate = False
     if args.calibrate:
         res = benchmark_depth_resolutions(
             args.model,
@@ -1551,6 +1568,7 @@ def main() -> None:
             depth_w, depth_h = int(cached["recommended"][0]), int(cached["recommended"][1])
         else:
             depth_w, depth_h = 252, 140
+            auto_calibrate = not args.no_auto_calibrate
 
     gl_fmt = QSurfaceFormat()
     gl_fmt.setVersion(3, 3)
@@ -1572,6 +1590,7 @@ def main() -> None:
         device_pref=args.device,
         hwdec=args.hwdec,
         target_fps=args.target_fps,
+        auto_calibrate=auto_calibrate,
     )
     win.show()
     sys.exit(app.exec())

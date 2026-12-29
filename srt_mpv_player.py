@@ -45,6 +45,7 @@ from srt_mpv.platform_utils import ResourceMonitor, TranscriptionLock, infer_gpu
 from srt_mpv.sbs_hud import SBS_MODES, SBS_NAME_RE, SbsCanvasHud, detect_sbs_video
 from srt_mpv.subtitles import (
     Cue,
+    _to_ms,
     embed_srt_in_video,
     export_subtitles_and_embed,
     fallback_subtitled_dir,

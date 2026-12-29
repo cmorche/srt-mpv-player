@@ -1,5 +1,6 @@
 """Cross-platform advisory locking and GPU/CPU utilization monitoring."""
 import os
+import re
 import shutil
 import subprocess
 import sys

@@ -8,6 +8,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 _SUBPROC_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
+VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv", ".wmv", ".mpg", ".mpeg"}
 SRT_TIME_RE = re.compile(
     r"(\d{2}):(\d{2}):(\d{2})[,.](\d{3})\s*-->\s*(\d{2}):(\d{2}):(\d{2})[,.](\d{3})"
 )
@@ -128,7 +129,7 @@ def embed_srt_in_video(video_path: Path, srt_path: Path, output_path: Path) -> N
         "language=eng",
         str(tmp_out),
     ]
-    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, creationflags=_SUBPROC_FLAGS)
     if res.returncode != 0:
         tmp_out.unlink(missing_ok=True)
         raise RuntimeError(res.stderr.strip() or f"ffmpeg exited {res.returncode}")
