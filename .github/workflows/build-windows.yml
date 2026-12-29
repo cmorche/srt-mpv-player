@@ -1,0 +1,54 @@
+name: Build Windows Binaries
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install PyQt6 python-mpv numpy PyOpenGL onnxruntime-directml pyinstaller
+
+      - name: Build Windows executables with PyInstaller
+        shell: pwsh
+        run: |
+          pyinstaller --noconfirm --windowed --name srt-mpv-player --add-data "srt_mpv;srt_mpv" srt_mpv_player.py
+          pyinstaller --noconfirm --windowed --name srt-mpv-compare srt_mpv_compare.py
+          pyinstaller --noconfirm --windowed --name srt-mpv-live3d srt_mpv_live3d.py
+
+          New-Item -ItemType Directory -Force -Path dist-bundle | Out-Null
+          Copy-Item -Recurse dist/srt-mpv-player dist-bundle/
+          Copy-Item -Recurse dist/srt-mpv-compare dist-bundle/
+          Copy-Item -Recurse dist/srt-mpv-live3d dist-bundle/
+          @"
+          SRT MPV Player — Windows x64 Bundle
+          ===================================
+          Prerequisites:
+          1. Place libmpv-2.dll (from shinchiro/mpv-winbuild-cmake) next to srt-mpv-player.exe,
+             srt-mpv-compare.exe, and srt-mpv-live3d.exe (or on your system PATH).
+          2. Optional: install ffmpeg on PATH for Whisper transcription, subtitle remuxing,
+             hover thumbnails, and 3D Full-SBS HEVC video export.
+          3. DirectML GPU acceleration is bundled for NVIDIA, AMD, and Intel GPUs in srt-mpv-live3d.exe.
+          "@ | Set-Content -Encoding UTF8 dist-bundle/README-WINDOWS.txt
+
+          Compress-Archive -Path dist-bundle/* -DestinationPath srt-mpv-player-windows-x64.zip -Force
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: srt-mpv-player-windows-x64
+          path: srt-mpv-player-windows-x64.zip
