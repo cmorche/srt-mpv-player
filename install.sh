@@ -36,9 +36,22 @@ fi
 echo "==> Installing binary to ${BIN_DEST}"
 mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_SVG_DIR}" "${ICON_PNG_DIR}"
 install -m 755 "${SRC}" "${BIN_DEST}"
+if [[ -d "${SCRIPT_DIR}/srt_mpv" ]]; then
+    echo "==> Installing srt_mpv package to ${BIN_DIR}/srt_mpv"
+    rm -rf "${BIN_DIR}/srt_mpv"
+    cp -r "${SCRIPT_DIR}/srt_mpv" "${BIN_DIR}/srt_mpv"
+fi
 if [[ -f "${COMPARE_SRC}" ]]; then
     echo "==> Installing compare binary to ${COMPARE_DEST}"
     install -m 755 "${COMPARE_SRC}" "${COMPARE_DEST}"
+fi
+if [[ -f "${SCRIPT_DIR}/srt_mpv_live3d.py" ]]; then
+    echo "==> Installing live3d launcher to ${BIN_DIR}/srt-mpv-live3d"
+    cat <<EOF > "${BIN_DIR}/srt-mpv-live3d"
+#!/usr/bin/env bash
+exec "${SCRIPT_DIR}/.venv-live3d/bin/python" "${SCRIPT_DIR}/srt_mpv_live3d.py" "\$@"
+EOF
+    chmod 755 "${BIN_DIR}/srt-mpv-live3d"
 fi
 
 echo "==> Installing SVG icon to ${ICON_SVG}"

@@ -1,0 +1,31 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "srt-mpv-player"
+version = "0.2.0"
+description = "Wayland/Windows libmpv media player with synced SRT subtitles, 3D SBS dual-eye HUD, multi-video comparison, and live 2D-to-3D preview/export."
+requires-python = ">=3.11"
+license = { text = "MIT" }
+dependencies = [
+    "PyQt6>=6.5",
+    "python-mpv>=1.0",
+    "numpy>=1.26",
+    "PyOpenGL>=3.1",
+]
+
+[project.optional-dependencies]
+live3d = ["onnxruntime>=1.18"]
+live3d-cuda = ["onnxruntime-gpu>=1.18"]
+live3d-dml = ["onnxruntime-directml>=1.18"]
+faster-whisper = ["faster-whisper>=1.0"]
+
+[project.scripts]
+srt-mpv-player = "srt_mpv_player:main"
+srt-mpv-compare = "srt_mpv_compare:main"
+srt-mpv-live3d = "srt_mpv_live3d:main"
+
+[tool.setuptools]
+py-modules = ["srt_mpv_player", "srt_mpv_compare", "srt_mpv_live3d"]
+packages = ["srt_mpv"]
