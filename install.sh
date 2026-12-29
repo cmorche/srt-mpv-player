@@ -3,6 +3,7 @@ set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SRC="${SCRIPT_DIR}/srt_mpv_player.py"
+COMPARE_SRC="${SCRIPT_DIR}/srt_mpv_compare.py"
 
 BIN_DIR="${HOME}/.local/bin"
 APP_DIR="${HOME}/.local/share/applications"
@@ -10,6 +11,7 @@ ICON_SVG_DIR="${HOME}/.local/share/icons/hicolor/scalable/apps"
 ICON_PNG_DIR="${HOME}/.local/share/icons/hicolor/256x256/apps"
 
 BIN_DEST="${BIN_DIR}/srt-mpv-player"
+COMPARE_DEST="${BIN_DIR}/srt-mpv-compare"
 DESKTOP_DEST="${APP_DIR}/srt-mpv-player.desktop"
 ICON_SVG="${ICON_SVG_DIR}/srt-mpv-player.svg"
 ICON_PNG="${ICON_PNG_DIR}/srt-mpv-player.png"
@@ -26,10 +28,18 @@ fi
 
 echo "==> Checking syntax of srt_mpv_player.py"
 python3 -m py_compile "${SRC}"
+if [[ -f "${COMPARE_SRC}" ]]; then
+    echo "==> Checking syntax of srt_mpv_compare.py"
+    python3 -m py_compile "${COMPARE_SRC}"
+fi
 
 echo "==> Installing binary to ${BIN_DEST}"
 mkdir -p "${BIN_DIR}" "${APP_DIR}" "${ICON_SVG_DIR}" "${ICON_PNG_DIR}"
 install -m 755 "${SRC}" "${BIN_DEST}"
+if [[ -f "${COMPARE_SRC}" ]]; then
+    echo "==> Installing compare binary to ${COMPARE_DEST}"
+    install -m 755 "${COMPARE_SRC}" "${COMPARE_DEST}"
+fi
 
 echo "==> Installing SVG icon to ${ICON_SVG}"
 cat <<'SVG' > "${ICON_SVG}"

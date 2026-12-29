@@ -12,13 +12,30 @@ import sys
 import tempfile
 import threading
 import time
+import urllib.request
 from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # Windows
+
+try:
+    import msvcrt
+except ImportError:
+    msvcrt = None
+
 if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "wayland"
+
+if sys.platform == "win32":
+    _here = str(Path(__file__).resolve().parent)
+    os.environ["PATH"] = _here + os.pathsep + os.environ.get("PATH", "")
+
+_SUBPROC_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 from PyQt6.QtCore import (
     QByteArray,
@@ -58,6 +75,7 @@ from PyQt6.QtGui import (
     QPen,
     QPixmap,
     QPolygonF,
+    QRegion,
     QResizeEvent,
     QShortcut,
     QShowEvent,
@@ -85,8 +103,10 @@ from PyQt6.QtWidgets import (
     QListWidgetItem,
     QMainWindow,
     QMenu,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSlider,
     QSpinBox,
     QSplitter,
@@ -102,10 +122,12 @@ from PyQt6.QtWidgets import (
 try:
     import mpv
 except (ImportError, OSError) as exc:
-    sys.stderr.write(
-        f"Failed to load python-mpv / libmpv ({exc}).\n"
-        "Install with: sudo dnf install -y mpv-libs && pip install --user --break-system-packages python-mpv\n"
+    hint = (
+        "Place libmpv-2.dll (or mpv-2.dll) next to srt_mpv_player.py or on PATH, and run: pip install python-mpv"
+        if sys.platform == "win32"
+        else "Install with: sudo dnf install -y mpv-libs && pip install --user --break-system-packages python-mpv"
     )
+    sys.stderr.write(f"Failed to load python-mpv / libmpv ({exc}).\n{hint}\n")
     sys.exit(1)
 
 try:
@@ -139,6 +161,7 @@ AUDIO_EXTS = {".mp3", ".flac", ".ogg", ".opus", ".wav", ".m4a", ".aac", ".wma"}
 VIDEO_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".avi", ".m4v", ".ts", ".flv", ".wmv", ".mpg", ".mpeg"}
 MEDIA_EXTS = AUDIO_EXTS | VIDEO_EXTS
 PLAYBACK_RATES = (0.5, 0.75, 1.0, 1.25, 1.5, 1.75, 2.0)
+VIDEO_ZOOM_PRESETS = (50, 75, 100, 125, 150)
 
 MPRIS_SERVICE = "org.mpris.MediaPlayer2.srt_mpv_player"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
@@ -157,10 +180,11 @@ DEFAULT_HOTKEYS: dict[str, str] = {
     "toggle_sidebar": "T",
     "toggle_mute": "M",
     "toggle_keep_top": "K",
-    "toggle_ab_loop": "L",
+    "reveal_file": "L",
     "screenshot": "S",
     "fullscreen": "F",
     "fs_controls": "C",
+    "minimal_view": "H",
     "speed_down": "[",
     "speed_up": "]",
     "font_up": "=",
@@ -188,10 +212,11 @@ HOTKEY_LABELS: list[tuple[str, str]] = [
     ("toggle_sidebar", "Toggle Transcript Sidebar"),
     ("toggle_mute", "Mute / Unmute"),
     ("toggle_keep_top", "Keep on Top While Playing"),
-    ("toggle_ab_loop", "A-B Loop Start / End / Off"),
+    ("reveal_file", "Open File Location (Select File)"),
     ("screenshot", "Save Screenshot"),
     ("fullscreen", "Toggle Fullscreen"),
     ("fs_controls", "Peek Controls (Fullscreen)"),
+    ("minimal_view", "Toggle Minimal View"),
     ("speed_down", "Decrease Playback Speed"),
     ("speed_up", "Increase Playback Speed"),
     ("font_up", "Increase Subtitle Font Size"),
@@ -215,6 +240,110 @@ VIDEO_EMBED_MODES: list[tuple[str, str]] = [
     ("embed_suffix", "Embed into <name>_subtitled.<ext>"),
     ("srt_only", "External .srt only (skip ffmpeg remux)"),
 ]
+
+SBS_MODES: list[tuple[str, str]] = [
+    ("auto", "Auto (filename / video metadata)"),
+    ("force", "Force Dual-Eye SBS"),
+    ("off", "Off"),
+]
+
+SBS_NAME_RE = re.compile(
+    r"(?:^|[\s._-])(?:3d[-._]?)?(?:h[-._]?|half[-._]?|full[-._]?)?sbs(?:[-._]?3d)?(?:$|[\s._-])",
+    re.IGNORECASE,
+)
+
+def detect_sbs_video(media_path: Path | None, video_params: dict | None = None) -> bool:
+    if isinstance(video_params, dict):
+        stereo = str(video_params.get("stereo-in", "") or "").lower()
+        if "sbs" in stereo or "sidebyside" in stereo:
+            return True
+        w = video_params.get("dw") or video_params.get("w")
+        h = video_params.get("dh") or video_params.get("h")
+        if isinstance(w, (int, float)) and isinstance(h, (int, float)) and h > 0 and (w / h) >= 3.0:
+            return True
+    if media_path is not None and SBS_NAME_RE.search(media_path.stem):
+        return True
+    return False
+
+class TranscriptionLock:
+    """Cross-instance advisory lock so only one Whisper job runs at a time."""
+
+    def __init__(self) -> None:
+        runtime_dir = os.environ.get("XDG_RUNTIME_DIR")
+        uid_or_user = os.getuid() if hasattr(os, "getuid") else (os.environ.get("USERNAME") or "user")
+        base = Path(runtime_dir) if runtime_dir else (Path(tempfile.gettempdir()) / f"srt-mpv-player-{uid_or_user}")
+        base.mkdir(parents=True, exist_ok=True)
+        self.path = base / "whisper-transcribe.lock"
+        self._fd: int | None = None
+
+    @staticmethod
+    def _lock_fd(fd: int) -> None:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        elif msvcrt is not None:
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b" ")
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except OSError as exc:
+                raise BlockingIOError from exc
+
+    @staticmethod
+    def _unlock_fd(fd: int) -> None:
+        if fcntl is not None:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        elif msvcrt is not None:
+            os.lseek(fd, 0, os.SEEK_SET)
+            try:
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+            except OSError:
+                pass
+
+    def try_acquire(self) -> bool:
+        if self._fd is not None:
+            return True
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o660)
+        try:
+            self._lock_fd(fd)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except OSError:
+            os.close(fd)
+            raise
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, f"{os.getpid()}\n".encode("ascii"))
+        self._fd = fd
+        return True
+
+    def release(self) -> None:
+        if self._fd is None:
+            return
+        try:
+            self._unlock_fd(self._fd)
+            os.lseek(self._fd, 0, os.SEEK_SET)
+            os.ftruncate(self._fd, 0)
+        finally:
+            os.close(self._fd)
+            self._fd = None
+
+    def active_pid(self) -> int | None:
+        if self._fd is not None:
+            return os.getpid()
+        fd = os.open(self.path, os.O_CREAT | os.O_RDWR, 0o660)
+        try:
+            try:
+                self._lock_fd(fd)
+            except BlockingIOError:
+                os.lseek(fd, 0, os.SEEK_SET)
+                raw = os.read(fd, 32).decode("ascii", errors="ignore").strip()
+                return int(raw) if raw.isdigit() else -1
+            self._unlock_fd(fd)
+            return None
+        finally:
+            os.close(fd)
 
 
 def event_to_keyseqs(event: QKeyEvent) -> list[QKeySequence]:
@@ -395,6 +524,7 @@ class ResourceMonitor:
                 stderr=subprocess.DEVNULL,
                 text=True,
                 timeout=0.45,
+                creationflags=_SUBPROC_FLAGS,
             )
             if res.returncode == 0 and res.stdout.strip():
                 vals = [int(x.strip()) for x in res.stdout.strip().splitlines() if x.strip().isdigit()]
@@ -559,7 +689,9 @@ def theme_icon(name: str, fallback: QStyle.StandardPixmap) -> QIcon:
     return style.standardIcon(fallback) if style is not None else QIcon()
 
 
-def burn_subtitle_onto_image(img: QImage, text: str, base_font: QFont) -> QImage:
+def burn_subtitle_onto_image(
+    img: QImage, text: str, base_font: QFont, sbs: bool = False, sbs_depth_px: int = 12
+) -> QImage:
     out = img.convertToFormat(QImage.Format.Format_ARGB32_Premultiplied)
     painter = QPainter(out)
     try:
@@ -568,31 +700,38 @@ def burn_subtitle_onto_image(img: QImage, text: str, base_font: QFont) -> QImage
 
         w, h = out.width(), out.height()
         font = QFont(base_font)
-        font.setPixelSize(max(18, int(round(h * 0.042))))
+        font.setPixelSize(max(18, int(round(h * (0.036 if sbs else 0.042)))))
         font.setWeight(QFont.Weight.Medium)
         painter.setFont(font)
 
-        margin_x = max(24, int(w * 0.06))
-        max_text_w = max(120, w - 2 * margin_x)
+        if sbs:
+            half_w = w / 2.0
+            disparity = (sbs_depth_px / 1000.0) * half_w
+            regions = [(0.0, half_w, +disparity), (half_w, w - half_w, -disparity)]
+        else:
+            regions = [(0.0, float(w), 0.0)]
         flags = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap
-        bounds = painter.fontMetrics().boundingRect(QRect(0, 0, max_text_w, h), flags, text)
-
-        pad_x = max(16, int(round(h * 0.02)))
+        pad_x = max(14, int(round(h * 0.018)))
         pad_y = max(8, int(round(h * 0.01)))
-        box_w = min(w - 24, bounds.width() + 2 * pad_x)
-        box_h = bounds.height() + 2 * pad_y
-        box_x = (w - box_w) / 2.0
         bottom_pad = max(20.0, h * 0.04)
-        box_y = max(12.0, h - box_h - bottom_pad)
-        pill = QRectF(box_x, box_y, box_w, box_h)
-
         radius = max(6.0, h * 0.008)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor(0, 0, 0, 188))
-        painter.drawRoundedRect(pill, radius, radius)
-
-        painter.setPen(QColor("#f5f5f5"))
-        painter.drawText(pill.adjusted(pad_x, pad_y, -pad_x, -pad_y), flags, text)
+        for rx, rw, shift_x in regions:
+            margin_x = max(16, int(rw * 0.06))
+            max_text_w = max(80, int(rw) - 2 * margin_x)
+            bounds = painter.fontMetrics().boundingRect(QRect(0, 0, max_text_w, h), flags, text)
+            box_w = min(rw - 16.0, bounds.width() + 2 * pad_x)
+            box_h = bounds.height() + 2 * pad_y
+            min_x = rx + 6.0
+            max_x = rx + rw - box_w - 6.0
+            raw_x = rx + (rw - box_w) / 2.0 + shift_x
+            box_x = max(min_x, min(max_x, raw_x))
+            box_y = max(12.0, h - box_h - bottom_pad)
+            pill = QRectF(box_x, box_y, box_w, box_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(0, 0, 0, 188))
+            painter.drawRoundedRect(pill, radius, radius)
+            painter.setPen(QColor("#f5f5f5"))
+            painter.drawText(pill.adjusted(pad_x, pad_y, -pad_x, -pad_y), flags, text)
     finally:
         painter.end()
     return out
@@ -644,7 +783,15 @@ def render_audio_subtitle_card(
     return img
 
 
+_KWIN_LOCK = threading.Lock()
+
+
 def kwin_set_keep_above(pid: int, enabled: bool) -> bool:
+    with _KWIN_LOCK:
+        return _kwin_set_keep_above_unlocked(pid, enabled)
+
+
+def _kwin_set_keep_above_unlocked(pid: int, enabled: bool) -> bool:
     if not HAS_QT_DBUS:
         return False
     bus = QDBusConnection.sessionBus()
@@ -854,33 +1001,62 @@ def find_whisper_cli(explicit: Path | None = None) -> Path | None:
     env_cli = os.environ.get("WHISPER_CPP_CLI")
     if env_cli:
         candidates.append(Path(env_cli))
-    which_cli = shutil.which("whisper-cli")
-    if which_cli:
-        candidates.append(Path(which_cli))
+    for name in ("whisper-cli.exe", "whisper-cli") if sys.platform == "win32" else ("whisper-cli",):
+        which_cli = shutil.which(name)
+        if which_cli:
+            candidates.append(Path(which_cli))
     candidates.extend(
         [
+            Path.home() / "whisper.cpp" / "build" / "bin" / "Release" / "whisper-cli.exe",
+            Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli.exe",
             Path.home() / "whisper.cpp" / "build" / "bin" / "whisper-cli",
             Path.home() / ".local" / "bin" / "whisper-cli",
         ]
     )
     for p in candidates:
-        if p.is_file() and os.access(p, os.X_OK):
+        if p.is_file() and (sys.platform == "win32" or os.access(p, os.X_OK)):
             return p.resolve()
     return None
+
+
+GGML_MODEL_ALIASES: dict[str, str] = {
+    "tiny": "ggml-tiny.bin",
+    "tiny.en": "ggml-tiny.en.bin",
+    "base": "ggml-base.bin",
+    "base.en": "ggml-base.en.bin",
+    "small": "ggml-small.bin",
+    "small.en": "ggml-small.en.bin",
+    "medium": "ggml-medium.bin",
+    "medium.en": "ggml-medium.en.bin",
+    "large-v3-turbo": "ggml-large-v3-turbo.bin",
+    "large-v3": "ggml-large-v3.bin",
+}
+
+
+def ggml_target_dir(explicit_dir: Path | None = None) -> Path:
+    if explicit_dir:
+        return explicit_dir.expanduser()
+    env_dir = os.environ.get("WHISPER_CPP_MODELS")
+    if env_dir:
+        return Path(env_dir).expanduser()
+    wcpp_models = Path.home() / "whisper.cpp" / "models"
+    if wcpp_models.is_dir():
+        return wcpp_models
+    return Path.home() / ".local" / "share" / "whisper.cpp" / "models"
 
 
 def find_ggml_model(model_size: str, explicit: Path | None = None) -> Path | None:
     if explicit and explicit.is_file():
         return explicit.resolve()
-    direct = Path(model_size)
+    direct = Path(model_size).expanduser()
     if direct.is_file():
         return direct.resolve()
 
-    filename = model_size if model_size.endswith(".bin") else f"ggml-{model_size}.bin"
+    filename = GGML_MODEL_ALIASES.get(model_size, model_size if model_size.endswith(".bin") else f"ggml-{model_size}.bin")
     search_dirs: list[Path] = []
     env_dir = os.environ.get("WHISPER_CPP_MODELS")
     if env_dir:
-        search_dirs.append(Path(env_dir))
+        search_dirs.append(Path(env_dir).expanduser())
     search_dirs.extend(
         [
             Path.home() / "whisper.cpp" / "models",
@@ -889,10 +1065,45 @@ def find_ggml_model(model_size: str, explicit: Path | None = None) -> Path | Non
         ]
     )
     for d in search_dirs:
-        p = d / filename
-        if p.is_file():
-            return p.resolve()
+        cand = d / filename
+        if cand.is_file():
+            return cand.resolve()
     return None
+
+
+def download_ggml_model(
+    model_size: str,
+    dest_dir: Path | None = None,
+    progress_cb=None,
+    cancel_event: threading.Event | None = None,
+) -> Path:
+    filename = GGML_MODEL_ALIASES.get(model_size, model_size if model_size.endswith(".bin") else f"ggml-{model_size}.bin")
+    target_dir = ggml_target_dir(dest_dir)
+    target_dir.mkdir(parents=True, exist_ok=True)
+    final_path = target_dir / filename
+    tmp_path = target_dir / f".{filename}.{os.getpid()}.part"
+    url = f"https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{filename}"
+    req = urllib.request.Request(url, headers={"User-Agent": "srt-mpv-player/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            total = int(resp.headers.get("Content-Length") or 0)
+            downloaded = 0
+            with open(tmp_path, "wb") as out:
+                while True:
+                    if cancel_event is not None and cancel_event.is_set():
+                        raise RuntimeError("Model download cancelled")
+                    chunk = resp.read(262144)
+                    if not chunk:
+                        break
+                    out.write(chunk)
+                    downloaded += len(chunk)
+                    if progress_cb is not None:
+                        progress_cb(downloaded, total)
+        os.replace(tmp_path, final_path)
+        return final_path.resolve()
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
 
 
 class ThumbnailWorker(QThread):
@@ -965,7 +1176,7 @@ class ThumbnailWorker(QThread):
                         "-frames:v",
                         "1",
                         "-vf",
-                        "scale=240:-2:flags=fast_bilinear",
+                        "scale=160:-2:flags=fast_bilinear",
                         "-f",
                         "image2pipe",
                         "-vcodec",
@@ -1017,7 +1228,7 @@ class ScrubPreviewPopup(QFrame):
         self.text_label = QLabel()
         self.text_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.text_label.setWordWrap(True)
-        self.text_label.setMaximumWidth(250)
+        self.text_label.setMaximumWidth(175)
         self.text_label.setStyleSheet("color: #e5e7eb; font-size: 11px; border: none;")
         layout.addWidget(self.text_label)
 
@@ -1180,9 +1391,17 @@ class ClickSlider(QSlider):
         self._buffer_value: int = 0
         self._waveform_peaks: list[float] = []
         self._show_waveform: bool = True
+        self._ab_a_ms: int | None = None
+        self._ab_b_ms: int | None = None
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setFixedHeight(18)
+
+    def set_ab_loop(self, a_ms: int | None, b_ms: int | None) -> None:
+        if a_ms != self._ab_a_ms or b_ms != self._ab_b_ms:
+            self._ab_a_ms = a_ms
+            self._ab_b_ms = b_ms
+            self.update()
 
     def set_buffer_value(self, value: int) -> None:
         clamped = max(0, int(value))
@@ -1241,6 +1460,24 @@ class ClickSlider(QSlider):
                 painter.end()
 
         super().paintEvent(event)
+
+        if self._ab_a_ms is not None and span_val > 0 and groove.width() > 0:
+            ab_painter = QPainter(self)
+            try:
+                ab_painter.setPen(Qt.PenStyle.NoPen)
+                ra = max(0.0, min(1.0, (self._ab_a_ms - self.minimum()) / span_val))
+                xa = groove.x() + int(round(ra * groove.width()))
+                if self._ab_b_ms is not None and self._ab_b_ms > self._ab_a_ms:
+                    rb = max(0.0, min(1.0, (self._ab_b_ms - self.minimum()) / span_val))
+                    xb = groove.x() + int(round(rb * groove.width()))
+                    ab_painter.setBrush(QColor(245, 158, 11, 70))
+                    ab_painter.drawRect(QRectF(xa, groove.top() - 2, max(2, xb - xa), groove.height() + 4))
+                    ab_painter.setBrush(QColor(245, 158, 11, 235))
+                    ab_painter.drawRect(QRectF(xb - 1, groove.top() - 3, 2.0, groove.height() + 6))
+                ab_painter.setBrush(QColor(245, 158, 11, 235))
+                ab_painter.drawRect(QRectF(xa - 1, groove.top() - 3, 2.0, groove.height() + 6))
+            finally:
+                ab_painter.end()
 
         if self._buffer_value <= self.minimum() or span_val <= 0 or groove.width() <= 0:
             return
@@ -1428,6 +1665,382 @@ def make_divider() -> QFrame:
     return line
 
 
+class SbsCanvasHud:
+    """Single-eye coordinate-space (0..half_w, 0..h) dual-eye canvas HUD for Full-SBS 3D displays."""
+
+    SPEED_PRESETS = (0.5, 0.75, 1.0, 1.25, 1.5, 2.0)
+    DEPTH_PRESETS = (("0px", 0), ("8px", 8), ("16px", 16), ("24px", 24), ("-12px", -12))
+
+    def __init__(self) -> None:
+        self.visible: bool = False
+        self.menu_open: bool = False
+        self.cursor_in_view: bool = False
+        self.eye_x: float = 0.0
+        self.eye_y: float = 0.0
+        self.hover_id: str = ""
+        self.scrub_dragging: bool = False
+        self.scrub_hover_ratio: float | None = None
+        self.scrub_hover_label: str = ""
+
+        # Lightweight state snapshot pushed by SrtMpvPlayer
+        self.pos_ms: int = 0
+        self.duration_ms: int = 0
+        self.paused: bool = True
+        self.rate: float = 1.0
+        self.show_subs: bool = True
+        self.font_px: int = 23
+        self.sbs_mode: str = "auto"
+        self.sbs_depth_px: int = 12
+        self.is_fullscreen: bool = False
+
+        # Cached eye-local hit geometry
+        self._bar_rect: QRectF = QRectF()
+        self._scrub_rect: QRectF = QRectF()
+        self._menu_rect: QRectF = QRectF()
+        self._hit_items: list[tuple[str, object, QRectF]] = []
+
+    @staticmethod
+    def map_pointer(x: float, y: float, full_w: int, h: int) -> tuple[float, float]:
+        half_w = max(1.0, full_w * 0.5)
+        eye_x = float(x) % half_w
+        eye_y = max(0.0, min(max(1.0, float(h) - 1.0), float(y)))
+        return (eye_x, eye_y)
+
+    @staticmethod
+    def scale_for(half_w: float, h: float) -> float:
+        return max(0.45, min(1.25, min(half_w / 1920.0, h / 1080.0)))
+
+    def bar_lift_px(self, half_w: float, h: float) -> float:
+        if not self.visible:
+            return 0.0
+        sc = self.scale_for(half_w, h)
+        return (126.0 * sc) + 18.0
+
+    @staticmethod
+    def cursor_dirty_region(
+        old_pos: tuple[float, float] | None,
+        new_pos: tuple[float, float] | None,
+        full_w: int,
+        h: int,
+    ) -> QRegion:
+        half_w = full_w // 2
+        pad = 36
+        reg = QRegion()
+        for pt in (old_pos, new_pos):
+            if pt is None:
+                continue
+            ex, ey = int(round(pt[0])), int(round(pt[1]))
+            reg = reg.united(QRect(ex - 8, ey - 8, pad + 16, pad + 16))
+            reg = reg.united(QRect(half_w + ex - 8, ey - 8, pad + 16, pad + 16))
+        return reg.intersected(QRect(0, 0, full_w, h))
+
+    def layout_eye(self, half_w: float, h: float) -> None:
+        sc = self.scale_for(half_w, h)
+        self._hit_items = []
+
+        # Bottom control strip (spans ~88% of eye width)
+        bar_w = min(half_w - 32.0 * sc, max(320.0, half_w * 0.88))
+        bar_h = 112.0 * sc
+        bar_x = (half_w - bar_w) * 0.5
+        bar_y = h - bar_h - 18.0 * sc
+        self._bar_rect = QRectF(bar_x, bar_y, bar_w, bar_h)
+
+        # Scrub track (top row of strip)
+        pad_x = 22.0 * sc
+        scrub_y = bar_y + 12.0 * sc
+        scrub_h = 28.0 * sc
+        self._scrub_rect = QRectF(bar_x + pad_x, scrub_y, max(60.0, bar_w - 2.0 * pad_x), scrub_h)
+
+        # Control buttons (bottom row of strip)
+        btn_y = bar_y + 48.0 * sc
+        btn_h = 50.0 * sc
+        gap = 10.0 * sc
+        x = bar_x + pad_x
+
+        def add_strip_btn(action: str, payload: object, width: float) -> None:
+            nonlocal x
+            r = QRectF(x, btn_y, width, btn_h)
+            self._hit_items.append((action, payload, r))
+            x += width + gap
+
+        add_strip_btn("play_pause", None, 118.0 * sc)
+        add_strip_btn("speed_cycle", None, 110.0 * sc)
+        add_strip_btn("toggle_subs", None, 146.0 * sc)
+        # Right-aligned buttons: Menu + Fullscreen
+        fs_w = 136.0 * sc
+        menu_w = 122.0 * sc
+        fs_x = bar_x + bar_w - pad_x - fs_w
+        menu_x = fs_x - gap - menu_w
+        self._hit_items.append(("toggle_menu", None, QRectF(menu_x, btn_y, menu_w, btn_h)))
+        self._hit_items.append(("toggle_fullscreen", None, QRectF(fs_x, btn_y, fs_w, btn_h)))
+
+        # Centered dual-eye menu
+        if self.menu_open:
+            mw = min(half_w - 48.0 * sc, 780.0 * sc)
+            mh = min(h - bar_h - 60.0 * sc, 450.0 * sc)
+            mx = (half_w - mw) * 0.5
+            my = max(24.0 * sc, (h - bar_h - mh) * 0.5)
+            self._menu_rect = QRectF(mx, my, mw, mh)
+
+            mpad = 24.0 * sc
+            row_h = 52.0 * sc
+            row_gap = 14.0 * sc
+            label_w = 165.0 * sc
+            content_x = mx + mpad + label_w
+            content_w = max(120.0, mw - 2.0 * mpad - label_w)
+            ry = my + 62.0 * sc
+
+            # Row 1: Playback Speed presets
+            n_spd = len(self.SPEED_PRESETS)
+            sw = (content_w - (n_spd - 1) * 8.0 * sc) / n_spd
+            for i, spd in enumerate(self.SPEED_PRESETS):
+                r = QRectF(content_x + i * (sw + 8.0 * sc), ry, sw, row_h)
+                self._hit_items.append(("set_speed", spd, r))
+            ry += row_h + row_gap
+
+            # Row 2: Subtitles toggle + Font - / +
+            sub_btns = [("toggle_subs", None), ("font_step", -2), ("font_step", 2)]
+            bw3 = (content_w - 2 * 10.0 * sc) / 3.0
+            for i, (act, val) in enumerate(sub_btns):
+                r = QRectF(content_x + i * (bw3 + 10.0 * sc), ry, bw3, row_h)
+                self._hit_items.append((act, val, r))
+            ry += row_h + row_gap
+
+            # Row 3: 3D SBS Mode (Auto / Force / Off)
+            mode_btns = [("set_sbs_mode", "auto"), ("set_sbs_mode", "force"), ("set_sbs_mode", "off")]
+            for i, (act, val) in enumerate(mode_btns):
+                r = QRectF(content_x + i * (bw3 + 10.0 * sc), ry, bw3, row_h)
+                self._hit_items.append((act, val, r))
+            ry += row_h + row_gap
+
+            # Row 4: 3D SBS Depth presets
+            n_dep = len(self.DEPTH_PRESETS)
+            dw = (content_w - (n_dep - 1) * 8.0 * sc) / n_dep
+            for i, (_lbl, px) in enumerate(self.DEPTH_PRESETS):
+                r = QRectF(content_x + i * (dw + 8.0 * sc), ry, dw, row_h)
+                self._hit_items.append(("set_sbs_depth", px, r))
+            ry += row_h + row_gap
+
+            # Row 5: Fullscreen / Close Menu
+            bw2 = (content_w - 10.0 * sc) / 2.0
+            self._hit_items.append(("toggle_fullscreen", None, QRectF(content_x, ry, bw2, row_h)))
+            self._hit_items.append(("close_menu", None, QRectF(content_x + bw2 + 10.0 * sc, ry, bw2, row_h)))
+        else:
+            self._menu_rect = QRectF()
+
+    def hit_test(self, eye_x: float, eye_y: float, half_w: float, h: float) -> tuple[str, object] | None:
+        if not self.visible and not self.menu_open:
+            return None
+        self.layout_eye(half_w, h)
+        pt = QPointF(eye_x, eye_y)
+        # Menu items take priority when menu is open
+        if self.menu_open:
+            for action, payload, rect in reversed(self._hit_items):
+                if self._menu_rect.contains(rect.center()) and rect.contains(pt):
+                    return (action, payload)
+            if self._menu_rect.contains(pt):
+                return ("menu_bg", None)
+        if self.visible:
+            if self._scrub_rect.contains(pt):
+                ratio = max(0.0, min(1.0, (eye_x - self._scrub_rect.left()) / max(1.0, self._scrub_rect.width())))
+                return ("scrub", ratio)
+            for action, payload, rect in self._hit_items:
+                if self._bar_rect.contains(rect.center()) and rect.contains(pt):
+                    return (action, payload)
+            if self._bar_rect.contains(pt):
+                return ("bar_bg", None)
+        return None
+
+    def is_hovering_ui(self, half_w: float, h: float) -> bool:
+        return self.hit_test(self.eye_x, self.eye_y, half_w, h) is not None
+
+    def scrub_ratio_for_x(self, eye_x: float, half_w: float, h: float) -> float:
+        self.layout_eye(half_w, h)
+        return max(0.0, min(1.0, (eye_x - self._scrub_rect.left()) / max(1.0, self._scrub_rect.width())))
+
+    def _btn_label_and_active(self, action: str, payload: object) -> tuple[str, bool]:
+        if action == "play_pause":
+            return ("Play" if self.paused else "Pause", not self.paused)
+        if action == "speed_cycle":
+            return (f"{self.rate:g}x", abs(self.rate - 1.0) > 1e-3)
+        if action == "toggle_subs":
+            return ("Subs: ON" if self.show_subs else "Subs: OFF", self.show_subs)
+        if action == "toggle_menu":
+            return ("Menu", self.menu_open)
+        if action == "toggle_fullscreen":
+            return ("Exit FS" if self.is_fullscreen else "Fullscreen", self.is_fullscreen)
+        if action == "set_speed":
+            return (f"{float(payload):g}x", abs(self.rate - float(payload)) < 1e-3)
+        if action == "font_step":
+            return (f"Font - ({self.font_px})" if int(payload) < 0 else f"Font + ({self.font_px})", False)
+        if action == "set_sbs_mode":
+            labels = {"auto": "Auto", "force": "Force 3D", "off": "Off (2D)"}
+            return (labels.get(str(payload), str(payload)), self.sbs_mode == str(payload))
+        if action == "set_sbs_depth":
+            return (f"{int(payload):+d}px" if int(payload) != 0 else "0px", self.sbs_depth_px == int(payload))
+        if action == "close_menu":
+            return ("Close Menu", False)
+        return (action, False)
+
+    def paint_eye(self, painter: QPainter, half_w: float, h: float) -> None:
+        sc = self.scale_for(half_w, h)
+        self.layout_eye(half_w, h)
+        hit_now = self.hit_test(self.eye_x, self.eye_y, half_w, h) if self.cursor_in_view else None
+        hover_key = f"{hit_now[0]}:{hit_now[1]}" if hit_now else ""
+
+        ui_font = QFont(painter.font())
+        ui_font.setPixelSize(max(11, int(round(19.0 * sc))))
+        ui_font.setWeight(QFont.Weight.DemiBold)
+        painter.setFont(ui_font)
+
+        def draw_button(action: str, payload: object, rect: QRectF) -> None:
+            label, active = self._btn_label_and_active(action, payload)
+            key = f"{action}:{payload}"
+            hovered = (key == hover_key)
+            if active:
+                bg = QColor(37, 99, 235, 225) if not hovered else QColor(59, 130, 246, 240)
+                border = QColor(125, 211, 252, 230)
+            elif hovered:
+                bg = QColor(45, 55, 72, 235)
+                border = QColor(56, 189, 248, 220)
+            else:
+                bg = QColor(24, 30, 42, 215)
+                border = QColor(100, 116, 139, 120)
+            painter.setBrush(bg)
+            painter.setPen(QPen(border, max(1.0, 1.4 * sc)))
+            painter.drawRoundedRect(rect, 9.0 * sc, 9.0 * sc)
+            painter.setPen(QColor("#f8fafc"))
+            painter.drawText(rect, Qt.AlignmentFlag.AlignCenter, label)
+
+        # 1. Bottom control strip
+        if self.visible:
+            painter.setBrush(QColor(12, 15, 22, 218))
+            painter.setPen(QPen(QColor(148, 163, 184, 115), max(1.0, 1.2 * sc)))
+            painter.drawRoundedRect(self._bar_rect, 14.0 * sc, 14.0 * sc)
+
+            # Scrub track
+            sr = self._scrub_rect
+            track_h = 8.0 * sc
+            track_y = sr.center().y() - track_h * 0.5
+            track_rect = QRectF(sr.left(), track_y, sr.width(), track_h)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(QColor(51, 65, 85, 210))
+            painter.drawRoundedRect(track_rect, track_h * 0.5, track_h * 0.5)
+
+            ratio = (self.pos_ms / float(self.duration_ms)) if self.duration_ms > 0 else 0.0
+            ratio = max(0.0, min(1.0, ratio))
+            fill_w = sr.width() * ratio
+            if fill_w > 0:
+                painter.setBrush(QColor(56, 189, 248, 240))
+                painter.drawRoundedRect(QRectF(sr.left(), track_y, fill_w, track_h), track_h * 0.5, track_h * 0.5)
+
+            knob_r = (9.5 if (hover_key.startswith("scrub:") or self.scrub_dragging) else 7.5) * sc
+            knob_x = sr.left() + fill_w
+            painter.setBrush(QColor("#f8fafc"))
+            painter.setPen(QPen(QColor(14, 165, 233), max(1.5, 2.0 * sc)))
+            painter.drawEllipse(QPointF(knob_x, sr.center().y()), knob_r, knob_r)
+
+            # Scrub hover timestamp / cue preview pill (replaces single-eye ScrubPreviewPopup)
+            if self.scrub_hover_ratio is not None and self.scrub_hover_label:
+                pfont = QFont(ui_font)
+                pfont.setPixelSize(max(11, int(round(17.0 * sc))))
+                painter.setFont(pfont)
+                pfm = painter.fontMetrics()
+                pw = min(sr.width(), pfm.horizontalAdvance(self.scrub_hover_label) + 28.0 * sc)
+                ph = pfm.height() + 14.0 * sc
+                px = sr.left() + sr.width() * self.scrub_hover_ratio - pw * 0.5
+                px = max(sr.left(), min(sr.right() - pw, px))
+                py = self._bar_rect.top() - ph - 10.0 * sc
+                prect = QRectF(px, py, pw, ph)
+                painter.setBrush(QColor(12, 15, 22, 232))
+                painter.setPen(QPen(QColor(56, 189, 248, 190), max(1.0, 1.2 * sc)))
+                painter.drawRoundedRect(prect, 8.0 * sc, 8.0 * sc)
+                painter.setPen(QColor("#f1f5f9"))
+                painter.drawText(prect, Qt.AlignmentFlag.AlignCenter, self.scrub_hover_label)
+                painter.setFont(ui_font)
+
+            # Strip buttons
+            for action, payload, rect in self._hit_items:
+                if self._bar_rect.contains(rect.center()):
+                    draw_button(action, payload, rect)
+
+            # Elapsed / Total time centered between left buttons and right buttons
+            time_str = f"{fmt_time(self.pos_ms)} / {fmt_time(self.duration_ms)}"
+            mono = QFont("monospace")
+            mono.setStyleHint(QFont.StyleHint.Monospace)
+            mono.setPixelSize(max(11, int(round(19.0 * sc))))
+            mono.setWeight(QFont.Weight.DemiBold)
+            painter.setFont(mono)
+            painter.setPen(QColor("#e2e8f0"))
+            time_rect = QRectF(
+                self._bar_rect.left() + 410.0 * sc,
+                self._bar_rect.top() + 48.0 * sc,
+                max(60.0, self._bar_rect.width() - 700.0 * sc),
+                50.0 * sc,
+            )
+            painter.drawText(time_rect, Qt.AlignmentFlag.AlignCenter, time_str)
+            painter.setFont(ui_font)
+
+        # 2. Centered dual-eye menu
+        if self.menu_open and self._menu_rect.isValid():
+            mr = self._menu_rect
+            painter.setBrush(QColor(12, 15, 22, 238))
+            painter.setPen(QPen(QColor(56, 189, 248, 180), max(1.2, 1.6 * sc)))
+            painter.drawRoundedRect(mr, 16.0 * sc, 16.0 * sc)
+
+            title_font = QFont(ui_font)
+            title_font.setPixelSize(max(12, int(round(22.0 * sc))))
+            painter.setFont(title_font)
+            painter.setPen(QColor("#7dd3fc"))
+            painter.drawText(
+                QRectF(mr.left() + 24.0 * sc, mr.top() + 14.0 * sc, mr.width() - 48.0 * sc, 36.0 * sc),
+                Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                "3D SBS Controls",
+            )
+
+            painter.setFont(ui_font)
+            row_labels = ("Speed", "Subtitles", "3D SBS", "3D Depth", "View")
+            mpad = 24.0 * sc
+            row_h = 52.0 * sc
+            row_gap = 14.0 * sc
+            ry = mr.top() + 62.0 * sc
+            painter.setPen(QColor("#94a3b8"))
+            for lbl in row_labels:
+                painter.drawText(
+                    QRectF(mr.left() + mpad, ry, 155.0 * sc, row_h),
+                    Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft,
+                    lbl,
+                )
+                ry += row_h + row_gap
+
+            for action, payload, rect in self._hit_items:
+                if mr.contains(rect.center()):
+                    draw_button(action, payload, rect)
+
+        # 3. High-contrast dual-stroke software cursor
+        if self.cursor_in_view and (self.visible or self.menu_open):
+            cx, cy = self.eye_x, self.eye_y
+            cs = max(14.0, 26.0 * sc)
+            if hit_now is not None and hit_now[0] not in ("bar_bg", "menu_bg"):
+                painter.setPen(QPen(QColor(56, 189, 248, 220), max(1.5, 2.0 * sc)))
+                painter.setBrush(Qt.BrushStyle.NoBrush)
+                painter.drawEllipse(QPointF(cx, cy), 10.0 * sc, 10.0 * sc)
+            poly = QPolygonF(
+                [
+                    QPointF(cx, cy),
+                    QPointF(cx, cy + cs),
+                    QPointF(cx + cs * 0.28, cy + cs * 0.74),
+                    QPointF(cx + cs * 0.48, cy + cs * 1.05),
+                    QPointF(cx + cs * 0.62, cy + cs * 0.97),
+                    QPointF(cx + cs * 0.42, cy + cs * 0.66),
+                    QPointF(cx + cs * 0.72, cy + cs * 0.64),
+                ]
+            )
+            painter.setPen(QPen(QColor(10, 12, 18, 245), max(1.6, 2.4 * sc), Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
+            painter.setBrush(QColor(255, 255, 255, 245))
+            painter.drawPolygon(poly)
+
+
 class SubtitleOverlay(QWidget):
     """Transparent 2D overlay painted on top of MpvRenderView so QPainter never touches mpv's GL FBO."""
 
@@ -1448,6 +2061,9 @@ class SubtitleOverlay(QWidget):
         self._waveform_peaks: list[float] = []
         self._show_waveform: bool = True
         self._progress_ratio: float = 0.0
+        self._sbs_active: bool = False
+        self._sbs_depth_px: int = 12
+        self.sbs_hud = SbsCanvasHud()
 
     def paintEvent(self, _event: QPaintEvent) -> None:
         painter = QPainter(self)
@@ -1489,25 +2105,37 @@ class SubtitleOverlay(QWidget):
                 margin_x = max(24, int(self.width() * 0.06))
                 max_text_w = max(120, self.width() - 2 * margin_x)
                 flags = Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap
-                bounds = painter.fontMetrics().boundingRect(
-                    QRect(0, 0, max_text_w, self.height()), flags, self._subtitle
-                )
 
                 if self._has_video:
-                    pad_x, pad_y = 18, 9
-                    box_w = min(self.width() - 24, bounds.width() + 2 * pad_x)
-                    box_h = bounds.height() + 2 * pad_y
-                    box_x = (self.width() - box_w) / 2.0
+                    pad_x, pad_y = (12, 7) if self._sbs_active else (18, 9)
                     bottom_pad = 38.0 if is_fs else 22.0
-                    box_y = max(12.0, self.height() - box_h - bottom_pad)
-                    pill = QRectF(box_x, box_y, box_w, box_h)
-
-                    painter.setPen(Qt.PenStyle.NoPen)
-                    painter.setBrush(QColor(0, 0, 0, 188))
-                    painter.drawRoundedRect(pill, 6.0, 6.0)
-
-                    painter.setPen(QColor("#f5f5f5"))
-                    painter.drawText(pill.adjusted(pad_x, pad_y, -pad_x, -pad_y), flags, self._subtitle)
+                    if self._sbs_active:
+                        half_w = self.width() / 2.0
+                        # Lift 3D subtitles above the flat 0px HUD bar so depth and occlusion never conflict
+                        bottom_pad = max(bottom_pad, self.sbs_hud.bar_lift_px(half_w, float(self.height())))
+                        shift = float(self._sbs_depth_px)
+                        regions = [(0.0, half_w, +shift), (half_w, self.width() - half_w, -shift)]
+                    else:
+                        regions = [(0.0, float(self.width()), 0.0)]
+                    for rx, rw, shift_x in regions:
+                        rmargin = max(12, int(rw * 0.05))
+                        rmax_w = max(80, int(rw) - 2 * rmargin)
+                        rbounds = painter.fontMetrics().boundingRect(
+                            QRect(0, 0, rmax_w, self.height()), flags, self._subtitle
+                        )
+                        box_w = min(rw - 12.0, rbounds.width() + 2 * pad_x)
+                        box_h = rbounds.height() + 2 * pad_y
+                        min_x = rx + 6.0
+                        max_x = rx + rw - box_w - 6.0
+                        raw_x = rx + (rw - box_w) / 2.0 + shift_x
+                        box_x = max(min_x, min(max_x, raw_x))
+                        box_y = max(12.0, self.height() - box_h - bottom_pad)
+                        pill = QRectF(box_x, box_y, box_w, box_h)
+                        painter.setPen(Qt.PenStyle.NoPen)
+                        painter.setBrush(QColor(0, 0, 0, 188))
+                        painter.drawRoundedRect(pill, 6.0, 6.0)
+                        painter.setPen(QColor("#f5f5f5"))
+                        painter.drawText(pill.adjusted(pad_x, pad_y, -pad_x, -pad_y), flags, self._subtitle)
                 else:
                     text_rect = rect.adjusted(margin_x, 16, -margin_x, -16)
                     painter.setPen(QColor("#666666") if self._placeholder else QColor("#f5f5f5"))
@@ -1515,28 +2143,67 @@ class SubtitleOverlay(QWidget):
 
             if self._hud_text:
                 hud_font = QFont(self.font())
-                hud_font.setPixelSize(13)
-                hud_font.setWeight(QFont.Weight.DemiBold)
-                painter.setFont(hud_font)
-                fm = painter.fontMetrics()
-                tw = fm.horizontalAdvance(self._hud_text)
-                th = fm.height()
-                hx = self.width() - tw - 34.0
-                hy = 14.0
-                hud_rect = QRectF(max(12.0, hx), hy, min(self.width() - 24.0, tw + 22.0), th + 12.0)
-
-                painter.setPen(Qt.PenStyle.NoPen)
-                painter.setBrush(QColor(15, 18, 24, 210))
-                painter.drawRoundedRect(hud_rect, 6.0, 6.0)
-                painter.setPen(QColor("#7cc4ff"))
-                painter.drawText(hud_rect, Qt.AlignmentFlag.AlignCenter, self._hud_text)
+                if self._sbs_active:
+                    half_w = self.width() / 2.0
+                    sc = SbsCanvasHud.scale_for(half_w, float(self.height()))
+                    hud_font.setPixelSize(max(15, int(round(26.0 * sc))))
+                    hud_font.setWeight(QFont.Weight.DemiBold)
+                    painter.setFont(hud_font)
+                    fm = painter.fontMetrics()
+                    tw = fm.horizontalAdvance(self._hud_text)
+                    th = fm.height()
+                    pad_x = 20.0 * sc
+                    pad_y = 11.0 * sc
+                    margin = 24.0 * sc
+                    radius = 10.0 * sc
+                    box_w = min(half_w - 2.0 * margin, tw + 2.0 * pad_x)
+                    box_h = th + 2.0 * pad_y
+                    for ox in (0.0, half_w):
+                        hx = ox + half_w - box_w - margin
+                        hud_rect = QRectF(max(ox + margin, hx), margin, box_w, box_h)
+                        painter.setPen(QPen(QColor(56, 189, 248, 175), max(1.0, 1.5 * sc)))
+                        painter.setBrush(QColor(12, 15, 22, 228))
+                        painter.drawRoundedRect(hud_rect, radius, radius)
+                        painter.setPen(QColor("#bae6fd"))
+                        painter.drawText(hud_rect, Qt.AlignmentFlag.AlignCenter, self._hud_text)
+                else:
+                    hud_font.setPixelSize(13)
+                    hud_font.setWeight(QFont.Weight.DemiBold)
+                    painter.setFont(hud_font)
+                    fm = painter.fontMetrics()
+                    tw = fm.horizontalAdvance(self._hud_text)
+                    th = fm.height()
+                    hx = self.width() - tw - 34.0
+                    hy = 14.0
+                    hud_rect = QRectF(max(12.0, hx), hy, min(self.width() - 24.0, tw + 22.0), th + 12.0)
+                    painter.setPen(Qt.PenStyle.NoPen)
+                    painter.setBrush(QColor(15, 18, 24, 210))
+                    painter.drawRoundedRect(hud_rect, 6.0, 6.0)
+                    painter.setPen(QColor("#7cc4ff"))
+                    painter.drawText(hud_rect, Qt.AlignmentFlag.AlignCenter, self._hud_text)
 
             if self._flash_active:
                 painter.setPen(QColor(255, 255, 255, 220))
                 painter.setBrush(QColor(255, 255, 255, 36))
-                painter.drawRect(rect.adjusted(2.0, 2.0, -2.0, -2.0))
+                if self._sbs_active:
+                    half_w = self.width() / 2.0
+                    painter.drawRect(QRectF(2.0, 2.0, half_w - 4.0, self.height() - 4.0))
+                    painter.drawRect(QRectF(half_w + 2.0, 2.0, self.width() - half_w - 4.0, self.height() - 4.0))
+                else:
+                    painter.drawRect(rect.adjusted(2.0, 2.0, -2.0, -2.0))
 
-            if not is_fs:
+            # Dual-eye canvas HUD, menu, and mirrored software cursor (strictly clipped per eye half)
+            if self._sbs_active and (self.sbs_hud.visible or self.sbs_hud.menu_open):
+                half_w = self.width() / 2.0
+                vh = float(self.height())
+                for tx, clip_w in ((0.0, half_w), (half_w, self.width() - half_w)):
+                    painter.save()
+                    painter.setClipRect(QRectF(tx, 0.0, clip_w, vh))
+                    painter.translate(tx, 0.0)
+                    self.sbs_hud.paint_eye(painter, half_w, vh)
+                    painter.restore()
+
+            if not is_fs and not self._sbs_active and not getattr(self.window(), "_minimal_view", False):
                 painter.setPen(QColor("#2a2a2a"))
                 painter.setBrush(Qt.BrushStyle.NoBrush)
                 painter.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
@@ -1551,10 +2218,20 @@ class MpvRenderView(QOpenGLWidget):
     gl_ready = pyqtSignal()
     gl_error = pyqtSignal(str)
     open_requested = pyqtSignal()
+    reveal_file_requested = pyqtSignal()
     settings_requested = pyqtSignal()
     transcribe_requested = pyqtSignal()
+    auto_transcribe_toggle_requested = pyqtSignal()
+    cancel_queued_transcribe_requested = pyqtSignal()
+    sbs_mode_selected = pyqtSignal(str)
+    sbs_depth_selected = pyqtSignal(int)
     screenshot_requested = pyqtSignal()
     fullscreen_requested = pyqtSignal()
+    minimal_view_toggle_requested = pyqtSignal()
+    speed_step_requested = pyqtSignal(int)
+    speed_set_requested = pyqtSignal(float)
+    zoom_set_requested = pyqtSignal(int)
+    font_step_requested = pyqtSignal(int)
     play_pause_requested = pyqtSignal()
     subtitles_toggle_requested = pyqtSignal()
     transcript_toggle_requested = pyqtSignal()
@@ -1566,6 +2243,9 @@ class MpvRenderView(QOpenGLWidget):
     audio_track_selected = pyqtSignal(object)
     embedded_sub_selected = pyqtSignal(object)
     fs_pointer_moved = pyqtSignal(int, int)
+    sbs_seek_requested = pyqtSignal(int)
+    recent_file_selected = pyqtSignal(str)
+    clear_recent_requested = pyqtSignal()
 
     def __init__(self, player: mpv.MPV, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1592,6 +2272,22 @@ class MpvRenderView(QOpenGLWidget):
         self._flash_timer.setSingleShot(True)
         self._flash_timer.setInterval(120)
         self._flash_timer.timeout.connect(self._clear_flash)
+
+        # 3D SBS dual-eye canvas HUD timers (60Hz cursor coalescing + auto-hide)
+        self._sbs_last_painted_cursor: tuple[float, float] | None = None
+        self._sbs_pending_cursor: tuple[float, float] | None = None
+        self._sbs_last_hover_key: str = ""
+        self._sbs_hud_consumed_press: bool = False
+
+        self._sbs_cursor_timer = QTimer(self)
+        self._sbs_cursor_timer.setSingleShot(True)
+        self._sbs_cursor_timer.setInterval(16)
+        self._sbs_cursor_timer.timeout.connect(self._flush_sbs_cursor)
+
+        self._sbs_hud_hide_timer = QTimer(self)
+        self._sbs_hud_hide_timer.setSingleShot(True)
+        self._sbs_hud_hide_timer.setInterval(2500)
+        self._sbs_hud_hide_timer.timeout.connect(self._on_sbs_hud_timeout)
 
     def is_gl_ready(self) -> bool:
         return self._gl_initialized and self._mpv_ctx is not None
@@ -1729,6 +2425,210 @@ class MpvRenderView(QOpenGLWidget):
             self.overlay._show_subtitles = enabled
             self.overlay.update()
 
+    def set_sbs_active(self, enabled: bool) -> None:
+        if enabled != self.overlay._sbs_active:
+            self.overlay._sbs_active = enabled
+            hud = self.overlay.sbs_hud
+            if enabled:
+                self.setCursor(Qt.CursorShape.BlankCursor)
+                hud.visible = True
+                hud.menu_open = False
+                hud.scrub_dragging = False
+                self._sbs_hud_hide_timer.start()
+            else:
+                self._sbs_cursor_timer.stop()
+                self._sbs_hud_hide_timer.stop()
+                hud.visible = False
+                hud.menu_open = False
+                hud.cursor_in_view = False
+                hud.scrub_dragging = False
+                hud.scrub_hover_ratio = None
+                hud.scrub_hover_label = ""
+                self._sbs_last_painted_cursor = None
+                self._sbs_pending_cursor = None
+                self.unsetCursor()
+            self.overlay.update()
+
+    def is_sbs_active(self) -> bool:
+        return self.overlay._sbs_active
+
+    def is_sbs_menu_open(self) -> bool:
+        return self.overlay._sbs_active and self.overlay.sbs_hud.menu_open
+
+    def wake_sbs_hud(self) -> None:
+        if not self.overlay._sbs_active:
+            return
+        hud = self.overlay.sbs_hud
+        was_vis = hud.visible
+        hud.visible = True
+        self.setCursor(Qt.CursorShape.BlankCursor)
+        self._sbs_hud_hide_timer.start()
+        if not was_vis:
+            self.overlay.update()
+
+    def toggle_sbs_hud(self) -> None:
+        if not self.overlay._sbs_active:
+            return
+        hud = self.overlay.sbs_hud
+        if hud.visible or hud.menu_open:
+            hud.visible = False
+            hud.menu_open = False
+            hud.scrub_hover_ratio = None
+            self._sbs_hud_hide_timer.stop()
+        else:
+            hud.visible = True
+            self._sbs_hud_hide_timer.start()
+        self.overlay.update()
+
+    def toggle_sbs_menu(self) -> None:
+        if not self.overlay._sbs_active:
+            return
+        hud = self.overlay.sbs_hud
+        hud.menu_open = not hud.menu_open
+        if hud.menu_open:
+            hud.visible = True
+            self.setCursor(Qt.CursorShape.BlankCursor)
+            self._sbs_hud_hide_timer.stop()
+        else:
+            self._sbs_hud_hide_timer.start()
+        self.overlay.update()
+
+    def close_sbs_menu(self) -> bool:
+        if not self.overlay._sbs_active or not self.overlay.sbs_hud.menu_open:
+            return False
+        self.overlay.sbs_hud.menu_open = False
+        self._sbs_hud_hide_timer.start()
+        self.overlay.update()
+        return True
+
+    def update_sbs_hud_state(
+        self,
+        *,
+        pos_ms: int | None = None,
+        duration_ms: int | None = None,
+        paused: bool | None = None,
+        rate: float | None = None,
+        show_subs: bool | None = None,
+        font_px: int | None = None,
+        sbs_mode: str | None = None,
+        sbs_depth_px: int | None = None,
+        is_fullscreen: bool | None = None,
+    ) -> None:
+        hud = self.overlay.sbs_hud
+        changed = False
+        for attr, val in (
+            ("pos_ms", pos_ms),
+            ("duration_ms", duration_ms),
+            ("paused", paused),
+            ("rate", rate),
+            ("show_subs", show_subs),
+            ("font_px", font_px),
+            ("sbs_mode", sbs_mode),
+            ("sbs_depth_px", sbs_depth_px),
+            ("is_fullscreen", is_fullscreen),
+        ):
+            if val is not None and getattr(hud, attr) != val:
+                setattr(hud, attr, val)
+                changed = True
+        if changed and self.overlay._sbs_active and (hud.visible or hud.menu_open):
+            self.overlay.update()
+
+    def _on_sbs_hud_timeout(self) -> None:
+        if not self.overlay._sbs_active:
+            return
+        hud = self.overlay.sbs_hud
+        half_w = self.width() * 0.5
+        if hud.menu_open or hud.scrub_dragging or (hud.cursor_in_view and hud.is_hovering_ui(half_w, float(self.height()))):
+            self._sbs_hud_hide_timer.start()
+            return
+        hud.visible = False
+        hud.cursor_in_view = False
+        hud.scrub_hover_ratio = None
+        hud.scrub_hover_label = ""
+        self._sbs_last_painted_cursor = None
+        self.overlay.update()
+
+    def _flush_sbs_cursor(self) -> None:
+        if not self.overlay._sbs_active or self._sbs_pending_cursor is None:
+            return
+        hud = self.overlay.sbs_hud
+        old_pos = self._sbs_last_painted_cursor
+        ex, ey = self._sbs_pending_cursor
+        self._sbs_pending_cursor = None
+        hud.eye_x = ex
+        hud.eye_y = ey
+        hud.cursor_in_view = True
+
+        half_w = self.width() * 0.5
+        vh = float(self.height())
+        hit = hud.hit_test(ex, ey, half_w, vh)
+        hover_key = f"{hit[0]}:{hit[1]}" if hit else ""
+        hover_changed = hover_key != self._sbs_last_hover_key
+        self._sbs_last_hover_key = hover_key
+
+        # Update scrub hover preview pill (replaces single-eye ScrubPreviewPopup)
+        win = self.window()
+        prev_scrub_lbl = hud.scrub_hover_label
+        if hit and hit[0] == "scrub" and hud.duration_ms > 0:
+            ratio = float(hit[1])
+            hud.scrub_hover_ratio = ratio
+            ms = int(round(ratio * hud.duration_ms))
+            hud.scrub_hover_label = win._hover_preview_for_ms(ms) if hasattr(win, "_hover_preview_for_ms") else fmt_time(ms)
+        elif not hud.scrub_dragging:
+            hud.scrub_hover_ratio = None
+            hud.scrub_hover_label = ""
+        scrub_changed = hud.scrub_hover_label != prev_scrub_lbl
+
+        self._sbs_last_painted_cursor = (ex, ey)
+        if hover_changed or scrub_changed or hud.scrub_dragging:
+            self.overlay.update()
+        else:
+            reg = SbsCanvasHud.cursor_dirty_region(old_pos, (ex, ey), self.width(), self.height())
+            if not reg.isEmpty():
+                self.overlay.update(reg)
+
+    def _dispatch_sbs_action(self, action: str, payload: object) -> None:
+        if action == "play_pause":
+            self.play_pause_requested.emit()
+        elif action == "speed_cycle":
+            self.speed_step_requested.emit(1)
+        elif action == "set_speed":
+            self.speed_set_requested.emit(float(payload))
+        elif action == "toggle_subs":
+            self.subtitles_toggle_requested.emit()
+        elif action == "font_step":
+            self.font_step_requested.emit(int(payload))
+        elif action == "set_sbs_mode":
+            mode = str(payload)
+            if mode == "off":
+                self.overlay.sbs_hud.menu_open = False
+            self.sbs_mode_selected.emit(mode)
+        elif action == "set_sbs_depth":
+            self.sbs_depth_selected.emit(int(payload))
+        elif action == "toggle_menu":
+            self.toggle_sbs_menu()
+        elif action == "close_menu":
+            self.close_sbs_menu()
+        elif action == "toggle_fullscreen":
+            self.fullscreen_requested.emit()
+
+    def leaveEvent(self, event: QEvent) -> None:
+        if self.overlay._sbs_active:
+            hud = self.overlay.sbs_hud
+            hud.cursor_in_view = False
+            hud.scrub_hover_ratio = None
+            hud.scrub_hover_label = ""
+            self._sbs_pending_cursor = None
+            self._sbs_last_painted_cursor = None
+            self.overlay.update()
+        super().leaveEvent(event)
+
+    def set_sbs_depth_px(self, px: int) -> None:
+        clamped = max(-48, min(48, int(px)))
+        if clamped != self.overlay._sbs_depth_px:
+            self.overlay._sbs_depth_px = clamped
+            self.overlay.update()
+
     def set_hud_text(self, text: str) -> None:
         if text != self.overlay._hud_text:
             self.overlay._hud_text = text
@@ -1743,6 +2643,40 @@ class MpvRenderView(QOpenGLWidget):
 
     def mousePressEvent(self, event: QMouseEvent) -> None:
         self.window().setFocus()
+        if self.overlay._sbs_active and event.button() == Qt.MouseButton.LeftButton:
+            hud = self.overlay.sbs_hud
+            ex, ey = SbsCanvasHud.map_pointer(event.position().x(), event.position().y(), self.width(), self.height())
+            hud.eye_x, hud.eye_y = ex, ey
+            hud.cursor_in_view = True
+            self.wake_sbs_hud()
+            hit = hud.hit_test(ex, ey, self.width() * 0.5, float(self.height()))
+            if hit is not None:
+                self._sbs_hud_consumed_press = True
+                self._drag_origin = None
+                self._drag_started = False
+                action, payload = hit
+                if action == "scrub" and hud.duration_ms > 0:
+                    hud.scrub_dragging = True
+                    ratio = float(payload)
+                    ms = int(round(ratio * hud.duration_ms))
+                    hud.pos_ms = ms
+                    hud.scrub_hover_ratio = ratio
+                    self.sbs_seek_requested.emit(ms)
+                    self.overlay.update()
+                elif action not in ("bar_bg", "menu_bg"):
+                    self._dispatch_sbs_action(action, payload)
+                event.accept()
+                return
+            if hud.menu_open:
+                # Clicking outside the open dual-eye menu dismisses it without toggling play/pause
+                self._sbs_hud_consumed_press = True
+                self._drag_origin = None
+                self._drag_started = False
+                self.close_sbs_menu()
+                event.accept()
+                return
+            self._sbs_hud_consumed_press = False
+
         if event.button() == Qt.MouseButton.MiddleButton:
             self.screenshot_requested.emit()
             event.accept()
@@ -1764,11 +2698,33 @@ class MpvRenderView(QOpenGLWidget):
 
     def mouseMoveEvent(self, event: QMouseEvent) -> None:
         win = self.window()
+        if self.overlay._sbs_active:
+            hud = self.overlay.sbs_hud
+            ex, ey = SbsCanvasHud.map_pointer(event.position().x(), event.position().y(), self.width(), self.height())
+            if hud.scrub_dragging and (event.buttons() & Qt.MouseButton.LeftButton) and hud.duration_ms > 0:
+                ratio = hud.scrub_ratio_for_x(ex, self.width() * 0.5, float(self.height()))
+                ms = int(round(ratio * hud.duration_ms))
+                hud.eye_x, hud.eye_y = ex, ey
+                hud.pos_ms = ms
+                hud.scrub_hover_ratio = ratio
+                hud.scrub_hover_label = (
+                    win._hover_preview_for_ms(ms) if hasattr(win, "_hover_preview_for_ms") else fmt_time(ms)
+                )
+                self.sbs_seek_requested.emit(ms)
+                self.overlay.update()
+                event.accept()
+                return
+            self.wake_sbs_hud()
+            self._sbs_pending_cursor = (ex, ey)
+            if not self._sbs_cursor_timer.isActive():
+                self._sbs_cursor_timer.start()
+
         if (
             self._drag_origin is not None
             and not self._drag_started
             and (event.buttons() & Qt.MouseButton.LeftButton)
             and not win.isFullScreen()
+            and not (self.overlay._sbs_active and self.overlay.sbs_hud.scrub_dragging)
         ):
             delta = event.position() - self._drag_origin
             if delta.manhattanLength() >= QApplication.startDragDistance():
@@ -1779,7 +2735,7 @@ class MpvRenderView(QOpenGLWidget):
                     event.accept()
                     return
 
-        if win.isFullScreen():
+        if not self.overlay._sbs_active and (win.isFullScreen() or getattr(win, "_minimal_view", False)):
             pos = event.position()
             if self._last_hover_pos is None or (pos - self._last_hover_pos).manhattanLength() >= 4.0:
                 self._last_hover_pos = pos
@@ -1788,6 +2744,22 @@ class MpvRenderView(QOpenGLWidget):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        if self.overlay._sbs_active and event.button() == Qt.MouseButton.LeftButton:
+            hud = self.overlay.sbs_hud
+            if hud.scrub_dragging:
+                hud.scrub_dragging = False
+                self._sbs_hud_consumed_press = False
+                self._sbs_hud_hide_timer.start()
+                self.overlay.update()
+                event.accept()
+                return
+            if self._sbs_hud_consumed_press:
+                self._sbs_hud_consumed_press = False
+                self._drag_origin = None
+                self._drag_started = False
+                event.accept()
+                return
+
         was_click = (
             event.button() == Qt.MouseButton.LeftButton
             and not self._drag_started
@@ -1803,29 +2775,81 @@ class MpvRenderView(QOpenGLWidget):
         super().mouseReleaseEvent(event)
 
     def contextMenuEvent(self, event: QContextMenuEvent) -> None:
+        if self.overlay._sbs_active:
+            ex, ey = SbsCanvasHud.map_pointer(event.pos().x(), event.pos().y(), self.width(), self.height())
+            self.overlay.sbs_hud.eye_x, self.overlay.sbs_hud.eye_y = ex, ey
+            self.overlay.sbs_hud.cursor_in_view = True
+            self.toggle_sbs_menu()
+            event.accept()
+            return
         win = self.window()
         menu = QMenu(self)
-        act_open = menu.addAction("Open File... (Ctrl+O)")
-        act_play = menu.addAction("Play / Pause (Space)")
-        act_fs = menu.addAction("Exit Fullscreen (F)" if win.isFullScreen() else "Fullscreen (F)")
+
+        # File submenu
+        file_menu = menu.addMenu("File")
+        act_open = file_menu.addAction("Open File... (Ctrl+O)")
+        reveal_key = win._hotkey_label("reveal_file") if hasattr(win, "_hotkey_label") else "L"
+        act_reveal = file_menu.addAction(f"Open File Location ({reveal_key})")
+        act_reveal.setEnabled(getattr(win, "current_media", None) is not None)
+        recent_actions: dict = {}
+        act_clear_recent = None
+        recent_limit = int(getattr(win, "_recent_files_limit", 10))
+        if recent_limit > 0:
+            file_menu.addSeparator()
+            recent_menu = file_menu.addMenu("Open Recent")
+            recent_list = list(getattr(win, "_recent_files", []))[:recent_limit]
+            if recent_list:
+                for p_str in recent_list:
+                    p = Path(p_str)
+                    act_rec = recent_menu.addAction(p.name or p_str)
+                    act_rec.setToolTip(p_str)
+                    recent_actions[act_rec] = p_str
+                recent_menu.addSeparator()
+                act_clear_recent = recent_menu.addAction("Clear Recent")
+            else:
+                act_empty = recent_menu.addAction("No recent files")
+                act_empty.setEnabled(False)
         menu.addSeparator()
-        act_subs = menu.addAction("Hide Subtitles (V)" if self.overlay._show_subtitles else "Show Subtitles (V)")
-        act_trans = menu.addAction("Toggle Transcript Sidebar (T)")
-        act_retrans = menu.addAction("Re-transcribe with Whisper")
-        act_retrans.setEnabled(getattr(win, "current_media", None) is not None)
-        act_mute = menu.addAction("Mute / Unmute (M)")
-        act_top = menu.addAction("Keep on Top While Playing (K)")
+
+        # View submenu
+        view_menu = menu.addMenu("View")
+        act_fs = view_menu.addAction("Exit Fullscreen (F)" if win.isFullScreen() else "Fullscreen (F)")
+        act_minimal = view_menu.addAction("Minimal View (Hide UI)")
+        act_minimal.setCheckable(True)
+        act_minimal.setChecked(bool(getattr(win, "_minimal_view", False)))
+        act_top = view_menu.addAction("Keep on Top While Playing (K)")
         act_top.setCheckable(True)
         act_top.setChecked(bool(getattr(win, "_keep_on_top_playing", True)))
-        act_wave = menu.addAction("Audio Waveform Background")
+        view_menu.addSeparator()
+        act_trans = view_menu.addAction("Toggle Transcript Sidebar (T)")
+        act_wave = view_menu.addAction("Audio Waveform Background")
         act_wave.setCheckable(True)
         act_wave.setChecked(bool(getattr(win, "_show_waveform", True)))
-        act_burn = menu.addAction("Burn Subtitles into Video Screenshots")
-        act_burn.setCheckable(True)
-        act_burn.setChecked(bool(getattr(win, "_burn_subs_screenshot", True)))
-        act_clip = menu.addAction("Copy Screenshots to Clipboard")
-        act_clip.setCheckable(True)
-        act_clip.setChecked(bool(getattr(win, "_copy_screenshot_clipboard", True)))
+
+        # Playback submenu
+        playback_menu = menu.addMenu("Playback")
+        speed_menu = playback_menu.addMenu("Speed")
+        up_key = win._hotkey_label("speed_up") if hasattr(win, "_hotkey_label") else "]"
+        dn_key = win._hotkey_label("speed_down") if hasattr(win, "_hotkey_label") else "["
+        act_speed_up = speed_menu.addAction(f"Increase Speed ({up_key})")
+        act_speed_down = speed_menu.addAction(f"Decrease Speed ({dn_key})")
+        speed_menu.addSeparator()
+        speed_preset_actions: dict = {}
+        cur_rate = float(getattr(win, "_playback_rate", 1.0))
+        for r in PLAYBACK_RATES:
+            act_r = speed_menu.addAction(f"{r:g}x")
+            act_r.setCheckable(True)
+            act_r.setChecked(abs(cur_rate - r) < 1e-3)
+            speed_preset_actions[act_r] = r
+        zoom_menu = playback_menu.addMenu("Video Zoom")
+        zoom_menu.setEnabled(self.has_video())
+        zoom_preset_actions: dict = {}
+        cur_zoom = int(getattr(win, "_video_zoom_pct", 100))
+        for pct in VIDEO_ZOOM_PRESETS:
+            act_z = zoom_menu.addAction(f"{pct}%")
+            act_z.setCheckable(True)
+            act_z.setChecked(cur_zoom == pct)
+            zoom_preset_actions[act_z] = pct
 
         audio_actions: dict = {}
         sub_actions: dict = {}
@@ -1837,11 +2861,8 @@ class MpvRenderView(QOpenGLWidget):
         audio_tracks = [t for t in tracks if t.get("type") == "audio"]
         sub_tracks = [t for t in tracks if t.get("type") == "sub"]
 
-        if audio_tracks or sub_tracks:
-            menu.addSeparator()
-
         if audio_tracks:
-            audio_menu = menu.addMenu("Audio Track")
+            audio_menu = playback_menu.addMenu("Audio Track")
             any_audio_sel = any(t.get("selected") for t in audio_tracks)
             act_no_aud = audio_menu.addAction("Disable Audio")
             act_no_aud.setCheckable(True)
@@ -1860,8 +2881,20 @@ class MpvRenderView(QOpenGLWidget):
                 act.setChecked(bool(t.get("selected")))
                 audio_actions[act] = int(t["id"])
 
+        # Subtitles submenu
+        subs_menu = menu.addMenu("Subtitles")
+        act_subs = subs_menu.addAction("Hide Subtitles (V)" if self.overlay._show_subtitles else "Show Subtitles (V)")
+        font_menu = subs_menu.addMenu("Font Size")
+        up_k = win._hotkey_label("font_up") if hasattr(win, "_hotkey_label") else "="
+        dn_k = win._hotkey_label("font_down") if hasattr(win, "_hotkey_label") else "-"
+        cur_px = int(getattr(win, "_sub_font_px", 23))
+        act_font_up = font_menu.addAction(f"Increase Font Size ({up_k})")
+        act_font_dn = font_menu.addAction(f"Decrease Font Size ({dn_k})")
+        font_menu.addSeparator()
+        act_font_cur = font_menu.addAction(f"Current: {cur_px} px")
+        act_font_cur.setEnabled(False)
         if sub_tracks:
-            sub_menu = menu.addMenu("Embedded Subtitles")
+            sub_menu = subs_menu.addMenu("Embedded Subtitles")
             any_sub_sel = any(t.get("selected") for t in sub_tracks)
             act_no_sub = sub_menu.addAction("None (Use SRT / Whisper Overlay)")
             act_no_sub.setCheckable(True)
@@ -1879,12 +2912,43 @@ class MpvRenderView(QOpenGLWidget):
                 act.setCheckable(True)
                 act.setChecked(bool(t.get("selected")))
                 sub_actions[act] = int(t["id"])
+        sbs_menu = subs_menu.addMenu("3D SBS Subtitles")
+        sbs_actions: dict = {}
+        cur_sbs = str(getattr(win, "_sbs_mode", "auto"))
+        for code, label in SBS_MODES:
+            act_sbs = sbs_menu.addAction(label)
+            act_sbs.setCheckable(True)
+            act_sbs.setChecked(cur_sbs == code)
+            sbs_actions[act_sbs] = code
+        sbs_menu.addSeparator()
+        sbs_depth_actions: dict = {}
+        cur_depth = int(getattr(win, "_sbs_depth_px", 12))
+        for label, px_val in (("Flat (0px)", 0), ("Subtle Pop-Out (8px)", 8), ("Medium Pop-Out (16px)", 16), ("Strong Pop-Out (24px)", 24), ("Recessed (-12px)", -12)):
+            act_d = sbs_menu.addAction(label)
+            act_d.setCheckable(True)
+            act_d.setChecked(cur_depth == px_val)
+            sbs_depth_actions[act_d] = px_val
+        subs_menu.addSeparator()
+        act_retrans = subs_menu.addAction("Re-transcribe with Whisper")
+        act_retrans.setEnabled(getattr(win, "current_media", None) is not None)
+        act_cancel_queue = None
+        if getattr(win, "_queued_transcribe_media", None) is not None:
+            act_cancel_queue = subs_menu.addAction("Cancel Queued Transcription")
 
-        menu.addSeparator()
+        # Screenshot submenu
+        shot_menu = menu.addMenu("Screenshot")
         shot_key = win._hotkey_label("screenshot") if hasattr(win, "_hotkey_label") else "S"
         shot_label = f"Save Screenshot ({shot_key})" if self.has_video() else f"Save Subtitle Screenshot ({shot_key})"
-        act_shot = menu.addAction(shot_label)
+        act_shot = shot_menu.addAction(shot_label)
         act_shot.setEnabled(self.has_video() or bool(self.active_subtitle()))
+        shot_menu.addSeparator()
+        act_burn = shot_menu.addAction("Burn Subtitles into Video Screenshots")
+        act_burn.setCheckable(True)
+        act_burn.setChecked(bool(getattr(win, "_burn_subs_screenshot", True)))
+        act_clip = shot_menu.addAction("Copy Screenshots to Clipboard")
+        act_clip.setCheckable(True)
+        act_clip.setChecked(bool(getattr(win, "_copy_screenshot_clipboard", True)))
+
         menu.addSeparator()
         cfg_key = win._hotkey_label("open_settings") if hasattr(win, "_hotkey_label") else "Ctrl+,"
         act_settings = menu.addAction(f"Settings... ({cfg_key})")
@@ -1892,18 +2956,40 @@ class MpvRenderView(QOpenGLWidget):
         chosen = menu.exec(event.globalPos())
         if chosen is act_open:
             self.open_requested.emit()
-        elif chosen is act_play:
-            self.play_pause_requested.emit()
+        elif chosen is act_reveal:
+            self.reveal_file_requested.emit()
+        elif chosen in recent_actions:
+            self.recent_file_selected.emit(recent_actions[chosen])
+        elif act_clear_recent is not None and chosen is act_clear_recent:
+            self.clear_recent_requested.emit()
         elif chosen is act_fs:
             self.fullscreen_requested.emit()
+        elif chosen is act_minimal:
+            self.minimal_view_toggle_requested.emit()
+        elif chosen is act_speed_up:
+            self.speed_step_requested.emit(1)
+        elif chosen is act_speed_down:
+            self.speed_step_requested.emit(-1)
+        elif chosen in speed_preset_actions:
+            self.speed_set_requested.emit(speed_preset_actions[chosen])
+        elif chosen in zoom_preset_actions:
+            self.zoom_set_requested.emit(zoom_preset_actions[chosen])
         elif chosen is act_subs:
             self.subtitles_toggle_requested.emit()
+        elif chosen is act_font_up:
+            self.font_step_requested.emit(2)
+        elif chosen is act_font_dn:
+            self.font_step_requested.emit(-2)
         elif chosen is act_trans:
             self.transcript_toggle_requested.emit()
         elif chosen is act_retrans:
             self.transcribe_requested.emit()
-        elif chosen is act_mute:
-            self.mute_toggle_requested.emit()
+        elif act_cancel_queue is not None and chosen is act_cancel_queue:
+            self.cancel_queued_transcribe_requested.emit()
+        elif chosen in sbs_actions:
+            self.sbs_mode_selected.emit(sbs_actions[chosen])
+        elif chosen in sbs_depth_actions:
+            self.sbs_depth_selected.emit(sbs_depth_actions[chosen])
         elif chosen is act_top:
             self.keep_on_top_toggle_requested.emit()
         elif chosen is act_wave:
@@ -2190,6 +3276,8 @@ class WhisperCppWorker(BaseWhisperWorker):
         self.media_path = media_path
         self.cli_path = cli_path
         self.model_path = model_path
+        self.model_size = model_path.stem.removeprefix("ggml-") if model_path else "small"
+        self.download_missing_model = False
         self.device_pref = device_pref
         self.language = language or "auto"
         self.srt_mode = srt_mode
@@ -2230,6 +3318,32 @@ class WhisperCppWorker(BaseWhisperWorker):
         if not ffmpeg:
             self.failed.emit("ffmpeg not found in PATH (required to extract 16 kHz audio)")
             return
+
+        if self.model_path is None or not self.model_path.is_file():
+            if not self.download_missing_model:
+                self.failed.emit(f"GGML model '{self.model_size}' not found")
+                return
+            self.status_update.emit(f"Downloading ggml-{self.model_size}.bin...")
+            last_pct = -1
+            def _on_dl(done: int, total: int) -> None:
+                nonlocal last_pct
+                if total > 0:
+                    pct = int(done * 100 / total)
+                    if pct != last_pct:
+                        last_pct = pct
+                        self.status_update.emit(f"Downloading ggml-{self.model_size}.bin... {pct}%")
+                else:
+                    self.status_update.emit(f"Downloading ggml-{self.model_size}.bin... {done // (1024 * 1024)} MB")
+            try:
+                self.model_path = download_ggml_model(
+                    self.model_size,
+                    progress_cb=_on_dl,
+                    cancel_event=self.cancel_event,
+                )
+            except Exception as exc:
+                if not self.cancel_event.is_set():
+                    self.failed.emit(f"Model download failed: {exc}")
+                return
 
         try:
             with tempfile.TemporaryDirectory(prefix="srt_wcpp_") as tmpdir:
@@ -2607,8 +3721,8 @@ class SettingsDialog(QDialog):
         super().__init__(parent)
         self.setWindowTitle("Settings — SRT MPV Player")
         self.setWindowIcon(load_app_icon())
-        self.resize(660, 520)
-        self.setMinimumSize(560, 440)
+        self.resize(660, 650)
+        self.setMinimumSize(560, 580)
 
         self._hotkey_edits: dict[str, QKeySequenceEdit] = {}
         self._build_ui(cfg)
@@ -2662,7 +3776,7 @@ class SettingsDialog(QDialog):
 
         self.hwdec_combo = QComboBox()
         self.hwdec_combo.setEditable(True)
-        for m in ("auto-copy", "vaapi-copy", "vaapi", "vulkan-copy", "no"):
+        for m in ("auto-copy", "d3d11va-copy", "nvdec-copy", "dxva2-copy", "vaapi-copy", "vaapi", "vulkan-copy", "no"):
             self.hwdec_combo.addItem(m)
         self.hwdec_combo.setCurrentText(str(cfg["hwdec"]))
         form_play.addRow("Hardware decoding (mpv):", self.hwdec_combo)
@@ -2692,11 +3806,36 @@ class SettingsDialog(QDialog):
             self.audio_shot_combo.addItem(res)
         self.audio_shot_combo.setCurrentText(str(cfg["audio_shot_size"]))
         form_play.addRow("Audio screenshot size:", self.audio_shot_combo)
+
+        self.sbs_mode_combo = QComboBox()
+        for code, label in SBS_MODES:
+            self.sbs_mode_combo.addItem(label, code)
+        idx_sbs = self.sbs_mode_combo.findData(cfg.get("sbs_mode", "auto"))
+        self.sbs_mode_combo.setCurrentIndex(max(0, idx_sbs))
+        form_play.addRow("3D SBS subtitles:", self.sbs_mode_combo)
+
+        self.sbs_depth_spin = QSpinBox()
+        self.sbs_depth_spin.setRange(-48, 48)
+        self.sbs_depth_spin.setSuffix(" px")
+        self.sbs_depth_spin.setToolTip("Positive = raised toward viewer (negative parallax); negative = recessed")
+        self.sbs_depth_spin.setValue(int(cfg.get("sbs_depth_px", 12)))
+        form_play.addRow("3D SBS depth shift:", self.sbs_depth_spin)
+        self.recent_files_spin = QSpinBox()
+        self.recent_files_spin.setRange(0, 20)
+        self.recent_files_spin.setSpecialValueText("Disabled (0)")
+        self.recent_files_spin.setSuffix(" files")
+        self.recent_files_spin.setToolTip("Number of recently opened media files to remember in File → Open Recent (0 hides it)")
+        self.recent_files_spin.setValue(max(0, min(20, int(cfg.get("recent_files_limit", 10)))))
+        form_play.addRow("Recent files history:", self.recent_files_spin)
         gen_v.addWidget(grp_play)
 
         grp_beh = QGroupBox("Behavior && Privacy")
         beh_v = QVBoxLayout(grp_beh)
         beh_v.setSpacing(6)
+        self.chk_fit_window = QCheckBox("Fit window to video aspect ratio (on open && resize)")
+        self.chk_fit_window.setChecked(bool(cfg.get("fit_window_to_video", True)))
+        self.chk_reuse_instance = QCheckBox("Reuse existing window when opening files from file manager")
+        self.chk_reuse_instance.setChecked(bool(cfg.get("reuse_existing_instance", False)))
         self.chk_keep_top = QCheckBox("Keep window on top while playing")
         self.chk_keep_top.setChecked(bool(cfg["keep_on_top_playing"]))
         self.chk_waveform = QCheckBox("Show audio waveform background (audio-only files)")
@@ -2707,15 +3846,20 @@ class SettingsDialog(QDialog):
         self.chk_copy_clip.setChecked(bool(cfg["copy_screenshot_clipboard"]))
         self.chk_strip_meta = QCheckBox("Strip ancillary PNG metadata chunks from screenshots")
         self.chk_strip_meta.setChecked(bool(cfg["strip_png_metadata"]))
-        self.chk_invert_gest = QCheckBox("Invert two-finger trackpad scrub / volume direction")
-        self.chk_invert_gest.setChecked(bool(cfg["invert_gestures"]))
+        self.chk_invert_scrub = QCheckBox("Invert two-finger trackpad scrubbing direction")
+        self.chk_invert_scrub.setChecked(bool(cfg["invert_scrub_gesture"]))
+        self.chk_invert_vol = QCheckBox("Invert two-finger trackpad volume direction")
+        self.chk_invert_vol.setChecked(bool(cfg["invert_volume_gesture"]))
         for chk in (
+            self.chk_fit_window,
+            self.chk_reuse_instance,
             self.chk_keep_top,
             self.chk_waveform,
             self.chk_burn_subs,
             self.chk_copy_clip,
             self.chk_strip_meta,
-            self.chk_invert_gest,
+            self.chk_invert_scrub,
+            self.chk_invert_vol,
         ):
             beh_v.addWidget(chk)
         gen_v.addWidget(grp_beh)
@@ -2791,7 +3935,7 @@ class SettingsDialog(QDialog):
         form_eng.setSpacing(8)
 
         self.backend_combo = QComboBox()
-        for b in ("auto", "whisper-cpp", "faster-whisper"):
+        for b in ("auto", "whisper-cpp"):
             self.backend_combo.addItem(b)
         self.backend_combo.setCurrentText(str(cfg["backend"]))
         form_eng.addRow("Backend:", self.backend_combo)
@@ -2815,6 +3959,9 @@ class SettingsDialog(QDialog):
             self.lang_combo.addItem(lang)
         self.lang_combo.setCurrentText(str(cfg["whisper_lang"]))
         form_eng.addRow("Language:", self.lang_combo)
+        self.chk_auto_transcribe = QCheckBox("Automatically start transcription when no .srt exists")
+        self.chk_auto_transcribe.setChecked(bool(cfg.get("auto_transcribe", True)))
+        form_eng.addRow("", self.chk_auto_transcribe)
         wh_v.addWidget(grp_eng)
 
         grp_ov = QGroupBox("Custom Paths (Optional)")
@@ -2959,12 +4106,19 @@ class SettingsDialog(QDialog):
         self.offset_step_spin.setValue(100)
         self.font_px_spin.setValue(23)
         self.audio_shot_combo.setCurrentText("1920x1080")
+        self.sbs_mode_combo.setCurrentIndex(0)
+        self.sbs_depth_spin.setValue(12)
+        self.chk_fit_window.setChecked(True)
+        self.recent_files_spin.setValue(10)
+        self.chk_reuse_instance.setChecked(False)
         self.chk_keep_top.setChecked(True)
+        self.chk_auto_transcribe.setChecked(True)
         self.chk_waveform.setChecked(True)
         self.chk_burn_subs.setChecked(True)
         self.chk_copy_clip.setChecked(True)
         self.chk_strip_meta.setChecked(True)
-        self.chk_invert_gest.setChecked(False)
+        self.chk_invert_scrub.setChecked(False)
+        self.chk_invert_vol.setChecked(False)
         self.screenshots_dir_edit.setText(str(Path.home() / "Pictures" / "Screenshots"))
         self.subtitled_dir_edit.setText(str(Path.home() / "Videos" / "Subtitled"))
         self.srt_mode_combo.setCurrentIndex(0)
@@ -2989,12 +4143,19 @@ class SettingsDialog(QDialog):
             "offset_step_ms": self.offset_step_spin.value(),
             "sub_font_px": self.font_px_spin.value(),
             "audio_shot_size": self.audio_shot_combo.currentText().strip() or "1920x1080",
+            "sbs_mode": str(self.sbs_mode_combo.currentData()),
+            "sbs_depth_px": int(self.sbs_depth_spin.value()),
+            "fit_window_to_video": self.chk_fit_window.isChecked(),
+            "recent_files_limit": int(self.recent_files_spin.value()),
+            "reuse_existing_instance": self.chk_reuse_instance.isChecked(),
+            "auto_transcribe": self.chk_auto_transcribe.isChecked(),
             "keep_on_top_playing": self.chk_keep_top.isChecked(),
             "show_waveform": self.chk_waveform.isChecked(),
             "burn_subs_screenshot": self.chk_burn_subs.isChecked(),
             "copy_screenshot_clipboard": self.chk_copy_clip.isChecked(),
             "strip_png_metadata": self.chk_strip_meta.isChecked(),
-            "invert_gestures": self.chk_invert_gest.isChecked(),
+            "invert_scrub_gesture": self.chk_invert_scrub.isChecked(),
+            "invert_volume_gesture": self.chk_invert_vol.isChecked(),
             "screenshots_dir": self.screenshots_dir_edit.text().strip() or str(Path.home() / "Pictures" / "Screenshots"),
             "subtitled_dir": self.subtitled_dir_edit.text().strip() or str(Path.home() / "Videos" / "Subtitled"),
             "srt_export_mode": str(self.srt_mode_combo.currentData()),
@@ -3027,7 +4188,7 @@ class SrtMpvPlayer(QMainWindow):
     _mpv_log_error_sig = pyqtSignal(str)
     _screenshot_raw_ready = pyqtSignal(str, str, str)
     _screenshot_done = pyqtSignal(str, bool, bool)
-    _reembed_done = pyqtSignal(str, bool)
+    _reembed_done = pyqtSignal(str, str, bool)
 
     def __init__(
         self,
@@ -3050,7 +4211,8 @@ class SrtMpvPlayer(QMainWindow):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
 
         self.settings = QSettings("srt-mpv-player", "srt-mpv-player")
-        self.backend = backend or str(self.settings.value("backend", "auto"))
+        raw_backend = backend or str(self.settings.value("backend", "auto"))
+        self.backend = "whisper-cpp" if raw_backend == "faster-whisper" else raw_backend
         self.model_size = model_size or str(self.settings.value("model_size", "small"))
         self.device_pref = device_pref or str(self.settings.value("device", "auto"))
         self.hwdec_pref = hwdec or str(self.settings.value("hwdec", "auto-copy"))
@@ -3061,12 +4223,19 @@ class SrtMpvPlayer(QMainWindow):
         self.whisper_cli_arg = whisper_cli or (Path(saved_cli).expanduser() if saved_cli else None)
         self.whisper_model_arg = whisper_model or (Path(saved_mod).expanduser() if saved_mod else None)
         self.force_transcribe = force_transcribe
-        self._invert_gestures = (
+        legacy_invert = self.settings.value("invert_gestures", False, type=bool)
+        self._invert_scrub_gesture = (
             invert_gestures
             if invert_gestures is not None
-            else self.settings.value("invert_gestures", False, type=bool)
+            else self.settings.value("invert_scrub_gesture", legacy_invert, type=bool)
         )
-        self.gesture_sign = -1.0 if self._invert_gestures else 1.0
+        self._invert_volume_gesture = (
+            invert_gestures
+            if invert_gestures is not None
+            else self.settings.value("invert_volume_gesture", legacy_invert, type=bool)
+        )
+        self.scrub_gesture_sign = -1.0 if self._invert_scrub_gesture else 1.0
+        self.volume_gesture_sign = -1.0 if self._invert_volume_gesture else 1.0
 
         self._screenshots_dir = Path(
             str(self.settings.value("screenshots_dir", str(Path.home() / "Pictures" / "Screenshots")))
@@ -3081,7 +4250,43 @@ class SrtMpvPlayer(QMainWindow):
         self._seek_step_sec = max(1, min(60, int(self.settings.value("seek_step_sec", 5))))
         self._offset_step_ms = max(10, min(1000, int(self.settings.value("offset_step_ms", 100))))
         self._whisper_lang = str(self.settings.value("whisper_lang", "auto"))
+        self._auto_transcribe: bool = self.settings.value("auto_transcribe", True, type=bool)
+        self._fit_window_to_video: bool = self.settings.value("fit_window_to_video", True, type=bool)
+        try:
+            self._recent_files_limit: int = max(0, min(20, int(self.settings.value("recent_files_limit", 10))))
+        except (TypeError, ValueError):
+            self._recent_files_limit = 10
+        raw_recent = self.settings.value("recent_files", [])
+        if isinstance(raw_recent, str):
+            self._recent_files: list[str] = [raw_recent] if raw_recent else []
+        elif isinstance(raw_recent, list):
+            self._recent_files = [str(x) for x in raw_recent if x]
+        else:
+            self._recent_files = []
+        if self._recent_files_limit == 0:
+            self._recent_files = []
+        else:
+            self._recent_files = self._recent_files[: self._recent_files_limit]
+        self._reuse_existing_instance: bool = self.settings.value("reuse_existing_instance", False, type=bool)
+        self._minimal_view: bool = self.settings.value("minimal_view", False, type=bool)
+        self._sbs_mode: str = str(self.settings.value("sbs_mode", "auto")).lower()
+        if self._sbs_mode not in ("auto", "force", "off"):
+            self._sbs_mode = "auto"
+        self._sbs_depth_px: int = max(-48, min(48, int(self.settings.value("sbs_depth_px", 12))))
+        self._fit_pending: bool = False
+        self._video_ar: float | None = None
+        self._video_zoom_pct: int = 100
+        self._resizing_for_aspect: bool = False
+        self._resize_axis_hint: str = "w"
+        self._last_programmatic_resize: tuple[int, int] | None = None
+        self._initial_fit_target: tuple[int, int] | None = None
+        self._transcribe_lock = TranscriptionLock()
+        self._queued_transcribe_media: Path | None = None
         self._hotkeys: dict[str, str] = self._load_hotkeys()
+        self._hotkey_seqs: dict[str, QKeySequence] = {}
+        self._rebuild_hotkey_cache()
+        self._show_remaining_time: bool = self.settings.value("show_remaining_time", False, type=bool)
+        self._pending_thumb_req: tuple[str, int, float] | None = None
 
         self._pending_load: tuple[Path, bool] | None = (
             (initial_file, force_transcribe) if initial_file is not None else None
@@ -3097,7 +4302,7 @@ class SrtMpvPlayer(QMainWindow):
 
         self._thumb_worker = ThumbnailWorker()
         self._thumb_worker.start()
-        self._thumb_cache: OrderedDict[tuple[str, int], QPixmap] = OrderedDict()
+        self._thumb_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
         self._hover_state: tuple[int, QPoint] | None = None
 
         self.current_media: Path | None = None
@@ -3109,6 +4314,8 @@ class SrtMpvPlayer(QMainWindow):
         self._backend_label: str = ""
         self._util_label: str = ""
         self._hwdec_active: str = ""
+        self._media_spec: str = ""
+        self._last_lock_holder: int | None = None
         self._status_detail: str = ""
         self._buffered_ms: int = 0
         self._duration_ms: int = 0
@@ -3126,6 +4333,7 @@ class SrtMpvPlayer(QMainWindow):
         self._sub_font_px: int = int(self.settings.value("sub_font_px", 23))
         self._show_subtitles: bool = self.settings.value("show_subtitles", True, type=bool)
         self._dragging_slider: bool = False
+        self._drag_seek_ms: int | None = None
         self._last_sub_text: str = ""
         self._active_cue_idx: int = -1
         self._transcript_auto_scroll: bool = True
@@ -3176,6 +4384,8 @@ class SrtMpvPlayer(QMainWindow):
         self._build_ui()
         self.scrub_popup = ScrubPreviewPopup(self)
         self._restore_ui_state()
+        if self._minimal_view:
+            self._apply_minimal_view()
         self._bind_signals()
         self._bind_shortcuts()
 
@@ -3210,6 +4420,35 @@ class SrtMpvPlayer(QMainWindow):
         self._fs_hide_timer.setInterval(1800)
         self._fs_hide_timer.timeout.connect(self._on_fs_hide_timeout)
 
+        self._minimal_hide_timer = QTimer(self)
+        self._minimal_hide_timer.setSingleShot(True)
+        self._minimal_hide_timer.setInterval(1800)
+        self._minimal_hide_timer.timeout.connect(self._on_minimal_hide_timeout)
+
+        self._lock_poll_timer = QTimer(self)
+        self._lock_poll_timer.setInterval(1500)
+        self._lock_poll_timer.timeout.connect(self._poll_transcribe_lock)
+
+        self._thumb_debounce_timer = QTimer(self)
+        self._thumb_debounce_timer.setSingleShot(True)
+        self._thumb_debounce_timer.setInterval(50)
+        self._thumb_debounce_timer.timeout.connect(self._dispatch_thumb_request)
+
+        self._reembed_debounce_timer = QTimer(self)
+        self._reembed_debounce_timer.setSingleShot(True)
+        self._reembed_debounce_timer.setInterval(2000)
+        self._reembed_debounce_timer.timeout.connect(self._reembed_current_srt)
+
+        self._drag_seek_timer = QTimer(self)
+        self._drag_seek_timer.setSingleShot(True)
+        self._drag_seek_timer.setInterval(60)
+        self._drag_seek_timer.timeout.connect(self._commit_drag_seek)
+
+        self._aspect_resize_timer = QTimer(self)
+        self._aspect_resize_timer.setSingleShot(True)
+        self._aspect_resize_timer.setInterval(100)
+        self._aspect_resize_timer.timeout.connect(self._snap_window_to_video_aspect)
+
     def _bind_mpv_observers(self) -> None:
         @self.mpv.property_observer("duration")
         def _on_dur(_name, value) -> None:
@@ -3243,6 +4482,7 @@ class SrtMpvPlayer(QMainWindow):
 
     def _build_ui(self) -> None:
         self.splitter = QSplitter(Qt.Orientation.Horizontal, self)
+        self.splitter.setHandleWidth(2)
         self.setCentralWidget(self.splitter)
 
         mono_font = QFont("monospace")
@@ -3251,8 +4491,8 @@ class SrtMpvPlayer(QMainWindow):
         # Left: main player
         player_pane = QWidget(self.splitter)
         self.player_layout = QVBoxLayout(player_pane)
-        self.player_layout.setContentsMargins(8, 8, 6, 8)
-        self.player_layout.setSpacing(4)
+        self.player_layout.setContentsMargins(2, 2, 2, 2)
+        self.player_layout.setSpacing(2)
 
         self.top_bar = QWidget()
         top_v = QVBoxLayout(self.top_bar)
@@ -3263,6 +4503,8 @@ class SrtMpvPlayer(QMainWindow):
             f"Drop media or Ctrl+O (libmpv/{self.hwdec_pref})  •  Click: play/pause  •  Ctrl+←/→: frame  •  F: fullscreen"
         )
         self.status_label.setStyleSheet("color: #8e96a4; font-size: 11px;")
+        self.status_label.setMinimumWidth(0)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         top_v.addWidget(self.status_label)
 
         self.transcribe_bar = QProgressBar()
@@ -3280,10 +4522,13 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.set_font_px(self._sub_font_px)
         self.render_view.set_show_subtitles(self._show_subtitles)
         self.render_view.set_show_waveform(self._show_waveform)
+        self.render_view.set_sbs_depth_px(self._sbs_depth_px)
         self.player_layout.addWidget(self.render_view, stretch=1)
 
         # Compact MPC-HC / Qute Theater transport strip
         self.controls_bar = QWidget()
+        self.controls_bar.setMinimumWidth(0)
+        self.controls_bar.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Fixed)
         ctrl_v = QVBoxLayout(self.controls_bar)
         ctrl_v.setContentsMargins(0, 2, 0, 0)
         ctrl_v.setSpacing(2)
@@ -3355,7 +4600,10 @@ class SrtMpvPlayer(QMainWindow):
 
         self.time_label = QLabel("00:00 / 00:00")
         self.time_label.setFont(mono_font)
+        self.time_label.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.time_label.setToolTip("Click to toggle elapsed / remaining time")
         self.time_label.setStyleSheet("color: #aeb6c4; font-size: 11px; padding: 0 4px;")
+        self.time_label.installEventFilter(self)
 
         self.rate_combo = QComboBox()
         for r in PLAYBACK_RATES:
@@ -3432,8 +4680,8 @@ class SrtMpvPlayer(QMainWindow):
         # Right: clickable & inline-editable synced transcript sidebar
         self.transcript_panel = QWidget(self.splitter)
         t_layout = QVBoxLayout(self.transcript_panel)
-        t_layout.setContentsMargins(4, 8, 8, 8)
-        t_layout.setSpacing(6)
+        t_layout.setContentsMargins(2, 2, 2, 2)
+        t_layout.setSpacing(4)
 
         self.transcript_filter = QLineEdit()
         self.transcript_filter.setPlaceholderText("Filter transcript (Ctrl+F)...")
@@ -3458,17 +4706,19 @@ class SrtMpvPlayer(QMainWindow):
         )
         t_layout.addWidget(self.transcript_list, stretch=1)
 
-        self.inline_editor = QLineEdit(self.transcript_panel)
+        self.inline_editor = QPlainTextEdit(self.transcript_panel)
         self.inline_editor.setVisible(False)
+        self.inline_editor.setTabChangesFocus(True)
+        self.inline_editor.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.inline_editor.setStyleSheet(
-            "QLineEdit { background: #0f172a; color: #f8fafc; border: 1px solid #38bdf8; "
-            "border-radius: 4px; padding: 4px 6px; font-size: 12px; }"
+            "QPlainTextEdit { background: #0f172a; color: #f8fafc; border: 1px solid #38bdf8; "
+            "border-radius: 4px; padding: 3px 5px; font-size: 12px; }"
         )
         self.inline_editor.installEventFilter(self)
 
         self.transcript_panel.setVisible(self._pre_fs_sidebar)
-        self.splitter.setStretchFactor(0, 4)
-        self.splitter.setStretchFactor(1, 2)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 0)
         self.splitter.setSizes([820, 340])
 
     def _restore_ui_state(self) -> None:
@@ -3511,12 +4761,22 @@ class SrtMpvPlayer(QMainWindow):
         )
 
         self.render_view.open_requested.connect(self._open_dialog)
+        self.render_view.reveal_file_requested.connect(self.reveal_current_file)
         self.render_view.settings_requested.connect(self.open_settings_dialog)
         self.render_view.transcribe_requested.connect(self._manual_transcribe)
+        self.render_view.auto_transcribe_toggle_requested.connect(self.toggle_auto_transcribe)
+        self.render_view.cancel_queued_transcribe_requested.connect(self._cancel_queued_transcription)
+        self.render_view.sbs_mode_selected.connect(self.set_sbs_mode)
+        self.render_view.sbs_depth_selected.connect(self.set_sbs_depth_px)
         self.render_view.screenshot_requested.connect(self.save_screenshot)
         self.render_view.fullscreen_requested.connect(self.toggle_fullscreen)
+        self.render_view.minimal_view_toggle_requested.connect(self.toggle_minimal_view)
+        self.render_view.speed_step_requested.connect(self._step_playback_rate)
+        self.render_view.speed_set_requested.connect(self.set_playback_rate)
+        self.render_view.zoom_set_requested.connect(self.set_video_zoom)
         self.render_view.play_pause_requested.connect(self.toggle_play)
         self.render_view.subtitles_toggle_requested.connect(self.toggle_subtitles)
+        self.render_view.font_step_requested.connect(self._adjust_font_size)
         self.render_view.transcript_toggle_requested.connect(
             lambda: self.btn_transcript.setChecked(not self.btn_transcript.isChecked())
         )
@@ -3528,6 +4788,9 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.audio_track_selected.connect(self.select_audio_track)
         self.render_view.embedded_sub_selected.connect(self.select_embedded_sub)
         self.render_view.fs_pointer_moved.connect(self._on_fs_pointer_moved)
+        self.render_view.sbs_seek_requested.connect(self.seek_to)
+        self.render_view.recent_file_selected.connect(lambda p: self.load_media(Path(p)))
+        self.render_view.clear_recent_requested.connect(self._clear_recent_files)
 
         self._screenshot_raw_ready.connect(self._burn_and_save_screenshot)
         self._screenshot_done.connect(self._on_screenshot_done)
@@ -3540,7 +4803,7 @@ class SrtMpvPlayer(QMainWindow):
 
         self.seek_slider.sliderPressed.connect(lambda: setattr(self, "_dragging_slider", True))
         self.seek_slider.sliderReleased.connect(self._on_seek_release)
-        self.seek_slider.sliderMoved.connect(lambda v: self._update_time_label(v, self._duration_ms))
+        self.seek_slider.sliderMoved.connect(self._on_seek_drag)
         self.seek_slider.hover_moved.connect(self._on_scrub_hover)
         self.seek_slider.hover_left.connect(self._on_scrub_leave)
 
@@ -3552,6 +4815,13 @@ class SrtMpvPlayer(QMainWindow):
             val = self.settings.value(f"hotkeys/{action}", None)
             hk[action] = default_seq if val is None else str(val).strip()
         return hk
+
+    def _rebuild_hotkey_cache(self) -> None:
+        self._hotkey_seqs = {
+            act: QKeySequence(seq)
+            for act, seq in self._hotkeys.items()
+            if seq and seq.strip()
+        }
 
     def _hotkey_label(self, action: str) -> str:
         return self._hotkeys.get(action, "") or "Unbound"
@@ -3588,12 +4858,19 @@ class SrtMpvPlayer(QMainWindow):
             "offset_step_ms": self._offset_step_ms,
             "sub_font_px": self._sub_font_px,
             "audio_shot_size": self._audio_shot_spec,
+            "sbs_mode": self._sbs_mode,
+            "sbs_depth_px": self._sbs_depth_px,
+            "fit_window_to_video": self._fit_window_to_video,
+            "recent_files_limit": self._recent_files_limit,
+            "reuse_existing_instance": self._reuse_existing_instance,
+            "auto_transcribe": self._auto_transcribe,
             "keep_on_top_playing": self._keep_on_top_playing,
             "show_waveform": self._show_waveform,
             "burn_subs_screenshot": self._burn_subs_screenshot,
             "copy_screenshot_clipboard": self._copy_screenshot_clipboard,
             "strip_png_metadata": self._strip_png_metadata,
-            "invert_gestures": self._invert_gestures,
+            "invert_scrub_gesture": self._invert_scrub_gesture,
+            "invert_volume_gesture": self._invert_volume_gesture,
             "screenshots_dir": str(self._screenshots_dir),
             "subtitled_dir": str(self._subtitled_dir),
             "srt_export_mode": self._srt_export_mode,
@@ -3609,9 +4886,14 @@ class SrtMpvPlayer(QMainWindow):
         }
 
     def open_settings_dialog(self) -> None:
-        dlg = SettingsDialog(self._current_settings_dict(), self)
-        dlg.settings_applied.connect(self._apply_settings)
-        dlg.exec()
+        self.render_view.unsetCursor()
+        try:
+            dlg = SettingsDialog(self._current_settings_dict(), self)
+            dlg.settings_applied.connect(self._apply_settings)
+            dlg.exec()
+        finally:
+            if self.render_view.is_sbs_active():
+                self.render_view.setCursor(Qt.CursorShape.BlankCursor)
 
     def _apply_settings(self, cfg: dict) -> None:
         old_hwdec = self.hwdec_pref
@@ -3624,6 +4906,18 @@ class SrtMpvPlayer(QMainWindow):
         self._audio_shot_spec = cfg["audio_shot_size"]
         self.audio_shot_size = parse_resolution(self._audio_shot_spec)
 
+        self._sbs_mode = str(cfg.get("sbs_mode", "auto"))
+        self._sbs_depth_px = max(-48, min(48, int(cfg.get("sbs_depth_px", 12))))
+        self.render_view.set_sbs_depth_px(self._sbs_depth_px)
+        self._fit_window_to_video = bool(cfg.get("fit_window_to_video", True))
+        self._recent_files_limit = max(0, min(20, int(cfg.get("recent_files_limit", 10))))
+        if self._recent_files_limit == 0:
+            self._recent_files.clear()
+        else:
+            self._recent_files = self._recent_files[: self._recent_files_limit]
+        self._reuse_existing_instance = bool(cfg.get("reuse_existing_instance", False))
+        self._auto_transcribe = bool(cfg.get("auto_transcribe", True))
+        self._update_sbs_state()
         self._keep_on_top_playing = bool(cfg["keep_on_top_playing"])
         self._update_keep_above()
 
@@ -3638,8 +4932,10 @@ class SrtMpvPlayer(QMainWindow):
         self._burn_subs_screenshot = bool(cfg["burn_subs_screenshot"])
         self._copy_screenshot_clipboard = bool(cfg["copy_screenshot_clipboard"])
         self._strip_png_metadata = bool(cfg["strip_png_metadata"])
-        self._invert_gestures = bool(cfg["invert_gestures"])
-        self.gesture_sign = -1.0 if self._invert_gestures else 1.0
+        self._invert_scrub_gesture = bool(cfg["invert_scrub_gesture"])
+        self._invert_volume_gesture = bool(cfg["invert_volume_gesture"])
+        self.scrub_gesture_sign = -1.0 if self._invert_scrub_gesture else 1.0
+        self.volume_gesture_sign = -1.0 if self._invert_volume_gesture else 1.0
 
         self._screenshots_dir = Path(cfg["screenshots_dir"]).expanduser()
         self._subtitled_dir = Path(cfg["subtitled_dir"]).expanduser()
@@ -3647,7 +4943,8 @@ class SrtMpvPlayer(QMainWindow):
         self._video_embed_mode = cfg["video_embed_mode"]
         self._auto_reembed_edits = bool(cfg["auto_reembed_edits"])
 
-        self.backend = cfg["backend"]
+        old_model = self.model_size
+        self.backend = "whisper-cpp" if cfg["backend"] == "faster-whisper" else cfg["backend"]
         self.device_pref = cfg["device"]
         self.model_size = cfg["model_size"]
         self._whisper_lang = cfg["whisper_lang"]
@@ -3655,6 +4952,7 @@ class SrtMpvPlayer(QMainWindow):
         self.whisper_model_arg = Path(cfg["whisper_model"]).expanduser() if cfg["whisper_model"] else None
 
         self._hotkeys = dict(cfg["hotkeys"])
+        self._rebuild_hotkey_cache()
         self._refresh_hotkey_tooltips()
 
         if self.hwdec_pref != old_hwdec:
@@ -3665,20 +4963,36 @@ class SrtMpvPlayer(QMainWindow):
                 pass
 
         self._persist_settings()
-        self._show_hud("Settings saved")
+        if self.model_size != old_model and not self.whisper_model_arg:
+            self._ensure_model_downloaded(self.model_size)
+        else:
+            self._show_hud("Settings saved")
 
     def _persist_settings(self) -> None:
         self.settings.setValue("hwdec", self.hwdec_pref)
         self.settings.setValue("seek_step_sec", self._seek_step_sec)
         self.settings.setValue("offset_step_ms", self._offset_step_ms)
         self.settings.setValue("sub_font_px", self._sub_font_px)
+        if hasattr(self, "_sub_pill_alpha"):
+            self.settings.setValue("sub_pill_alpha", self._sub_pill_alpha)
+        if hasattr(self, "_sub_text_outline"):
+            self.settings.setValue("sub_text_outline", self._sub_text_outline)
         self.settings.setValue("audio_shot_size", self._audio_shot_spec)
+        self.settings.setValue("sbs_mode", self._sbs_mode)
+        self.settings.setValue("sbs_depth_px", self._sbs_depth_px)
+        self.settings.setValue("fit_window_to_video", self._fit_window_to_video)
+        self.settings.setValue("recent_files_limit", self._recent_files_limit)
+        self.settings.setValue("recent_files", self._recent_files)
+        self.settings.setValue("reuse_existing_instance", self._reuse_existing_instance)
+        self.settings.setValue("minimal_view", self._minimal_view)
+        self.settings.setValue("auto_transcribe", self._auto_transcribe)
         self.settings.setValue("keep_on_top_playing", self._keep_on_top_playing)
         self.settings.setValue("show_waveform", self._show_waveform)
         self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
         self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
         self.settings.setValue("strip_png_metadata", self._strip_png_metadata)
-        self.settings.setValue("invert_gestures", self._invert_gestures)
+        self.settings.setValue("invert_scrub_gesture", self._invert_scrub_gesture)
+        self.settings.setValue("invert_volume_gesture", self._invert_volume_gesture)
         self.settings.setValue("screenshots_dir", str(self._screenshots_dir))
         self.settings.setValue("subtitled_dir", str(self._subtitled_dir))
         self.settings.setValue("srt_export_mode", self._srt_export_mode)
@@ -3694,7 +5008,10 @@ class SrtMpvPlayer(QMainWindow):
             self.settings.setValue(f"hotkeys/{action}", seq)
 
     def _update_time_label(self, cur_ms: int, tot_ms: int) -> None:
-        text = f"{fmt_time(cur_ms)} / {fmt_time(tot_ms)}"
+        if self._show_remaining_time and tot_ms > 0:
+            text = f"-{fmt_time(max(0, tot_ms - cur_ms))} / {fmt_time(tot_ms)}"
+        else:
+            text = f"{fmt_time(cur_ms)} / {fmt_time(tot_ms)}"
         if text != self._last_time_text:
             self._last_time_text = text
             self.time_label.setText(text)
@@ -3730,22 +5047,30 @@ class SrtMpvPlayer(QMainWindow):
         if is_video:
             step = self._thumb_bucket_step()
             bucket = (max(0, pos_ms) // 1000 // step) * step
-            key = (str(self.current_media), bucket)
+            key = (str(self.current_media), step, bucket)
             pm = self._thumb_cache.get(key)
             if pm is not None:
                 self._thumb_cache.move_to_end(key)
             else:
-                # Show nearest cached neighbor immediately if available while decoding exact bucket
                 for delta in (-step, step, -2 * step, 2 * step):
-                    cand = self._thumb_cache.get((str(self.current_media), bucket + delta))
+                    cand = self._thumb_cache.get((str(self.current_media), step, bucket + delta))
                     if cand is not None:
                         pm = cand
                         break
-                self._thumb_worker.request(str(self.current_media), bucket, float(bucket))
+                self._pending_thumb_req = (str(self.current_media), bucket, float(bucket))
+                self._thumb_debounce_timer.start()
 
         self.scrub_popup.show_preview(global_anchor, text, pm, is_video)
 
+    def _dispatch_thumb_request(self) -> None:
+        req = self._pending_thumb_req
+        self._pending_thumb_req = None
+        if req is not None:
+            self._thumb_worker.request(*req)
+
     def _on_scrub_leave(self) -> None:
+        self._thumb_debounce_timer.stop()
+        self._pending_thumb_req = None
         self._hover_state = None
         self.scrub_popup.hide()
 
@@ -3755,7 +5080,8 @@ class SrtMpvPlayer(QMainWindow):
         pm = QPixmap()
         if not pm.loadFromData(jpeg_bytes, "JPEG"):
             return
-        key = (media_str, bucket)
+        step = self._thumb_bucket_step()
+        key = (media_str, step, bucket)
         self._thumb_cache[key] = pm
         self._thumb_cache.move_to_end(key)
         while len(self._thumb_cache) > 160:
@@ -3763,7 +5089,6 @@ class SrtMpvPlayer(QMainWindow):
 
         if self._hover_state is not None and self.scrub_popup.isVisible():
             pos_ms, anchor = self._hover_state
-            step = self._thumb_bucket_step()
             cur_bucket = (max(0, pos_ms) // 1000 // step) * step
             if abs(cur_bucket - bucket) <= step:
                 self.scrub_popup.show_preview(
@@ -3771,25 +5096,31 @@ class SrtMpvPlayer(QMainWindow):
                 )
 
     def _event_matches_action(self, event: QKeyEvent, action: str) -> bool:
-        seq_str = self._hotkeys.get(action, "").strip()
-        if not seq_str:
+        target = self._hotkey_seqs.get(action)
+        if target is None:
             return False
-        target = QKeySequence(seq_str)
         for s in event_to_keyseqs(event):
             if s.matches(target) == QKeySequence.SequenceMatch.ExactMatch:
                 return True
         return False
 
     def eventFilter(self, obj: QObject, event: QEvent) -> bool:
-        if obj is self.inline_editor and event.type() == QEvent.Type.KeyPress:
+        if obj is getattr(self, "time_label", None) and event.type() == QEvent.Type.MouseButtonPress:
+            if event.button() == Qt.MouseButton.LeftButton and self.current_media is not None:
+                self._show_remaining_time = not self._show_remaining_time
+                self.settings.setValue("show_remaining_time", self._show_remaining_time)
+                self._last_time_text = ""
+                self._update_time_label(self.current_pos_ms(), self._duration_ms)
+                return True
+        if obj is getattr(self, "inline_editor", None) and event.type() == QEvent.Type.KeyPress:
             key = event.key()
-            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter):
+            if key in (Qt.Key.Key_Return, Qt.Key.Key_Enter) and not (event.modifiers() & Qt.KeyboardModifier.ShiftModifier):
                 self._commit_inline_edit()
                 return True
             if key == Qt.Key.Key_Escape:
                 self._cancel_inline_edit()
                 return True
-        elif obj is self.transcript_filter and event.type() == QEvent.Type.KeyPress:
+        elif obj is getattr(self, "transcript_filter", None) and event.type() == QEvent.Type.KeyPress:
             if event.key() == Qt.Key.Key_Escape:
                 self.transcript_filter.clearFocus()
                 self.setFocus()
@@ -3854,13 +5185,16 @@ class SrtMpvPlayer(QMainWindow):
             try:
                 mode = "same_or_fallback" if self._srt_export_mode == "none" else self._srt_export_mode
                 _srt, emb = export_subtitles_and_embed(media, cues_copy, srt_mode=mode, embed_mode="embed_suffix", fallback_dir=self._subtitled_dir)
-                self._reembed_done.emit(emb.name if emb else _srt.name, True)
+                out_name = emb.name if emb else (_srt.name if _srt else media.name)
+                self._reembed_done.emit(str(media), out_name, True)
             except Exception as exc:
-                self._reembed_done.emit(str(exc), False)
+                self._reembed_done.emit(str(media), str(exc), False)
 
         threading.Thread(target=_worker, daemon=True).start()
 
-    def _on_reembed_done(self, msg: str, ok: bool) -> None:
+    def _on_reembed_done(self, media_str: str, msg: str, ok: bool) -> None:
+        if self._closing or self.current_media is None or str(self.current_media) != media_str:
+            return
         if ok:
             self._set_status_detail(f"Embedded SRT into {msg}")
             self._show_hud(f"Embedded: {msg}")
@@ -3877,8 +5211,10 @@ class SrtMpvPlayer(QMainWindow):
             return
         self._editing_row = row
         top_left = self.transcript_list.mapTo(self.transcript_panel, rect.topLeft())
-        self.inline_editor.setGeometry(top_left.x(), top_left.y(), rect.width(), max(28, rect.height()))
-        self.inline_editor.setText(" | ".join(self.cues[row].text.splitlines()))
+        lines = max(1, self.cues[row].text.count("\n") + 1)
+        ed_h = max(32, rect.height(), min(110, lines * 22 + 12))
+        self.inline_editor.setGeometry(top_left.x(), top_left.y(), rect.width(), ed_h)
+        self.inline_editor.setPlainText(self.cues[row].text)
         self.inline_editor.setVisible(True)
         self.inline_editor.raise_()
         self.inline_editor.setFocus()
@@ -3902,12 +5238,12 @@ class SrtMpvPlayer(QMainWindow):
 
     def _commit_inline_edit(self) -> None:
         row = self._editing_row
-        raw_text = self.inline_editor.text().strip()
+        raw_text = self.inline_editor.toPlainText().strip()
         self._cancel_inline_edit()
         if not (0 <= row < len(self.cues)) or not raw_text:
             return
 
-        new_text = "\n".join(part.strip() for part in raw_text.split(" | ") if part.strip())
+        new_text = "\n".join(part.strip() for part in raw_text.splitlines() if part.strip())
         old_text = self.cues[row].text
         if not new_text or new_text == old_text:
             return
@@ -3968,6 +5304,13 @@ class SrtMpvPlayer(QMainWindow):
             self._srt_path = target
             self._set_status_detail(f"Saved edit to {target.name}")
             self._show_hud(f"SRT saved: {target.name}")
+            if (
+                self._auto_reembed_edits
+                and self._video_embed_mode == "embed_suffix"
+                and self.current_media is not None
+                and self.current_media.suffix.lower() in VIDEO_EXTS
+            ):
+                self._reembed_debounce_timer.start()
         except OSError:
             if self.current_media is None:
                 return
@@ -3991,6 +5334,7 @@ class SrtMpvPlayer(QMainWindow):
         self.mpv.ab_loop_b = "no"
         self.btn_loop_a.setChecked(True)
         self.btn_loop_b.setChecked(False)
+        self.seek_slider.set_ab_loop(int(pos_sec * 1000), None)
         self._show_hud(f"Loop A: {fmt_time(int(pos_sec * 1000))}")
 
     def _set_loop_b_or_toggle(self) -> None:
@@ -4002,16 +5346,46 @@ class SrtMpvPlayer(QMainWindow):
             self._ab_b_sec = pos_sec
             self.mpv.ab_loop_b = pos_sec
             self.btn_loop_b.setChecked(True)
+            self.seek_slider.set_ab_loop(int(self._ab_a_sec * 1000), int(pos_sec * 1000))
             self._show_hud(
                 f"Loop: {fmt_time(int(self._ab_a_sec * 1000))} – {fmt_time(int(pos_sec * 1000))}"
             )
         else:
             self.toggle_ab_loop()
 
+    def _refresh_media_spec(self) -> None:
+        tracks: list[dict] = []
+        try:
+            tracks = self.mpv.track_list or []
+        except Exception:
+            tracks = []
+        v_track = next((t for t in tracks if t.get("type") == "video" and not t.get("albumart")), None)
+        a_track = next((t for t in tracks if t.get("type") == "audio" and t.get("selected")), None)
+        if v_track is None:
+            v_track = next((t for t in tracks if t.get("type") == "video" and not t.get("albumart")), None)
+        if a_track is None:
+            a_track = next((t for t in tracks if t.get("type") == "audio"), None)
+        parts: list[str] = []
+        if v_track is not None:
+            w = v_track.get("demux-w") or v_track.get("w")
+            h = v_track.get("demux-h") or v_track.get("h")
+            codec = str(v_track.get("codec") or "").strip()
+            res = f"{w}x{h}" if (w and h) else ""
+            v_spec = " ".join(x for x in (res, codec) if x)
+            if v_spec:
+                parts.append(v_spec)
+        if a_track is not None:
+            acodec = str(a_track.get("codec") or "").strip()
+            if acodec:
+                parts.append(f"aud:{acodec}" if v_track is not None else acodec)
+        self._media_spec = " / ".join(parts)
+
     def _refresh_status_bar(self) -> None:
         if self.current_media is None:
             return
         tags: list[str] = []
+        if self._media_spec:
+            tags.append(self._media_spec)
         if self.render_view.has_video():
             tags.append(f"hwdec: {self._hwdec_active}" if self._hwdec_active else "hwdec: sw")
         if self._backend_label:
@@ -4038,6 +5412,12 @@ class SrtMpvPlayer(QMainWindow):
         if has_video:
             self._clear_waveform()
             self._poll_hwdec()
+            self._update_sbs_state()
+            self._update_video_aspect_ratio()
+            if self._fit_pending:
+                self._fit_window_to_current_video()
+        else:
+            self._video_ar = None
         self._refresh_status_bar()
 
     def _poll_hwdec(self) -> None:
@@ -4063,12 +5443,20 @@ class SrtMpvPlayer(QMainWindow):
             has_vid = self.mpv.video_params is not None
         self.render_view.set_has_video(has_vid)
 
+        self._refresh_media_spec()
         if has_vid:
             self._clear_waveform()
             self._poll_hwdec()
+            self._update_sbs_state()
+            self._update_video_aspect_ratio()
+            if self._fit_pending:
+                self._fit_window_to_current_video()
             QTimer.singleShot(350, self._poll_hwdec)
         elif self._show_waveform and self.current_media is not None and not self._waveform_peaks:
+            self._video_ar = None
             self._start_waveform(self.current_media)
+        else:
+            self._video_ar = None
 
         try:
             self._paused = bool(self.mpv.pause)
@@ -4109,12 +5497,14 @@ class SrtMpvPlayer(QMainWindow):
         self._stop_waveform_worker()
         self._waveform_peaks = []
         worker = WaveformWorker(media_path)
-        worker.peaks_ready.connect(self._on_waveform_ready)
+        worker.peaks_ready.connect(lambda peaks, w=worker: self._on_waveform_ready(w, peaks))
         self._wave_worker = worker
         worker.start()
 
-    def _on_waveform_ready(self, peaks: list[float]) -> None:
-        if self.render_view.has_video():
+    def _on_waveform_ready(self, worker: WaveformWorker, peaks: list[float]) -> None:
+        if self._closing or worker is not self._wave_worker:
+            return
+        if self.current_media != worker.media_path or self.render_view.has_video():
             return
         self._waveform_peaks = peaks
         self.seek_slider.set_waveform_peaks(peaks, self._show_waveform)
@@ -4151,30 +5541,59 @@ class SrtMpvPlayer(QMainWindow):
             cb.setText(sub)
             self._show_hud("Copied subtitle")
 
-    def toggle_ab_loop(self) -> None:
-        if self.current_media is None:
+    def reveal_current_file(self) -> None:
+        if self.current_media is None or not self.current_media.exists():
+            self._show_hud("No media file to reveal")
             return
-        pos_sec = self.current_pos_ms() / 1000.0
-        if self._ab_a_sec is None:
-            self._set_loop_a_here()
-        elif self._ab_b_sec is None:
-            if pos_sec <= self._ab_a_sec + 0.1:
-                self._clear_ab_loop(announce=True)
-                return
-            self._ab_b_sec = pos_sec
-            self.mpv.ab_loop_b = pos_sec
-            self.btn_loop_b.setChecked(True)
-            self._show_hud(
-                f"Loop: {fmt_time(int(self._ab_a_sec * 1000))} – {fmt_time(int(pos_sec * 1000))}"
-            )
-        else:
-            self._clear_ab_loop(announce=True)
+        target = str(self.current_media.resolve())
+        uri = QUrl.fromLocalFile(target).toString()
+        launched = False
+        if sys.platform == "win32":
+            try:
+                subprocess.Popen(["explorer", f"/select,{target}"])
+                launched = True
+            except OSError:
+                launched = False
+        if not launched and shutil.which("dolphin"):
+            try:
+                subprocess.Popen(["dolphin", "--select", target], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                launched = True
+            except OSError:
+                launched = False
+        if not launched and shutil.which("dbus-send"):
+            try:
+                res = subprocess.run(
+                    [
+                        "dbus-send",
+                        "--session",
+                        "--dest=org.freedesktop.FileManager1",
+                        "--type=method_call",
+                        "/org/freedesktop/FileManager1",
+                        "org.freedesktop.FileManager1.ShowItems",
+                        f"array:string:{uri}",
+                        "string:",
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    timeout=2.0,
+                )
+                launched = res.returncode == 0
+            except (OSError, subprocess.SubprocessError):
+                launched = False
+        if not launched and shutil.which("xdg-open"):
+            try:
+                subprocess.Popen(["xdg-open", str(self.current_media.parent)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                launched = True
+            except OSError:
+                launched = False
+        self._show_hud("Opened file location" if launched else "Could not open file manager")
 
     def _clear_ab_loop(self, announce: bool = False) -> None:
         self._ab_a_sec = None
         self._ab_b_sec = None
         self.btn_loop_a.setChecked(False)
         self.btn_loop_b.setChecked(False)
+        self.seek_slider.set_ab_loop(None, None)
         try:
             self.mpv.ab_loop_a = "no"
             self.mpv.ab_loop_b = "no"
@@ -4228,27 +5647,97 @@ class SrtMpvPlayer(QMainWindow):
             self.btn_play.setIcon(theme_icon("media-playback-start", QStyle.StandardPixmap.SP_MediaPlay))
             self.btn_play.setToolTip("Play (Space)")
 
-        if self.current_media is not None and not self.sync_timer.isActive():
+        if playing and not self.sync_timer.isActive():
             self.sync_timer.start()
-        elif self.current_media is None and self.sync_timer.isActive():
+        elif not playing and self.sync_timer.isActive():
             self.sync_timer.stop()
 
         self._sync_subtitle()
         self._update_keep_above()
         self._emit_mpris({"PlaybackStatus": self.mpris_playback_status()})
 
+    def _ensure_transcript_expanded(self) -> None:
+        total = sum(self.splitter.sizes())
+        if total < 200:
+            total = max(self.width(), 960)
+        sizes = self.splitter.sizes()
+        sidebar_w = sizes[1] if len(sizes) == 2 else 0
+        min_sidebar = max(280, min(420, int(total * 0.28)))
+        if sidebar_w < 80:
+            player_w = max(420, total - min_sidebar)
+            self.splitter.setSizes([player_w, min_sidebar])
+
     def _on_transcript_toggled(self, checked: bool) -> None:
+        if self.render_view.is_sbs_active():
+            self.btn_transcript.blockSignals(True)
+            self.btn_transcript.setChecked(False)
+            self.btn_transcript.blockSignals(False)
+            return
         if not checked:
             self._cancel_inline_edit()
+        if checked and self._minimal_view and not self.isFullScreen():
+            self._minimal_view = False
+            self.settings.setValue("minimal_view", False)
+            self._pre_fs_sidebar = True
+            self._apply_minimal_view()
+            self._ensure_transcript_expanded()
+            self._show_hud("View: Normal")
+            return
         self.transcript_panel.setVisible(checked)
+        if checked:
+            self._ensure_transcript_expanded()
         if not self.isFullScreen():
             self._pre_fs_sidebar = checked
+            self._schedule_aspect_snap()
 
     def _focus_transcript_filter(self) -> None:
         if not self.transcript_panel.isVisible():
             self.btn_transcript.setChecked(True)
         self.transcript_filter.setFocus()
         self.transcript_filter.selectAll()
+
+    def toggle_minimal_view(self) -> None:
+        self._minimal_view = not self._minimal_view
+        self.settings.setValue("minimal_view", self._minimal_view)
+        if not self.isFullScreen():
+            if self._minimal_view:
+                self._pre_fs_sidebar = self.transcript_panel.isVisible()
+            self._apply_minimal_view()
+        hk = self._hotkey_label("minimal_view")
+        self._show_hud(f"View: Minimal ({hk} or right-click to restore)" if self._minimal_view else "View: Normal")
+
+    def _sync_chrome_visibility(self) -> None:
+        """Unified chrome controller: 3D SBS canvas HUD takes precedence over Qt bars."""
+        sbs = self.render_view.is_sbs_active()
+        is_fs = self.isFullScreen()
+        hide_chrome = sbs or is_fs or self._minimal_view
+        if hide_chrome:
+            self._cancel_inline_edit()
+            self.scrub_popup.hide()
+            self.top_bar.setVisible(False)
+            self.controls_bar.setVisible(False)
+            self.btn_transcript.blockSignals(True)
+            self.btn_transcript.setChecked(False)
+            self.btn_transcript.blockSignals(False)
+            self.transcript_panel.setVisible(False)
+            self.player_layout.setContentsMargins(0, 0, 0, 0)
+            self.player_layout.setSpacing(0)
+        else:
+            self.player_layout.setContentsMargins(2, 2, 2, 2)
+            self.player_layout.setSpacing(2)
+            self.top_bar.setVisible(True)
+            self.controls_bar.setVisible(True)
+            self.btn_transcript.blockSignals(True)
+            self.btn_transcript.setChecked(self._pre_fs_sidebar)
+            self.btn_transcript.blockSignals(False)
+            self.transcript_panel.setVisible(self._pre_fs_sidebar)
+        self.render_view.update_sbs_hud_state(is_fullscreen=is_fs)
+        self.render_view.refresh_overlay()
+
+    def _apply_minimal_view(self) -> None:
+        self._sync_chrome_visibility()
+        if not self.isFullScreen():
+            self._schedule_aspect_snap()
 
     def toggle_fullscreen(self) -> None:
         if self.isFullScreen():
@@ -4262,45 +5751,41 @@ class SrtMpvPlayer(QMainWindow):
             self._apply_fullscreen_chrome(self.isFullScreen())
 
     def _apply_fullscreen_chrome(self, is_fs: bool) -> None:
+        if not hasattr(self, "_fs_hide_timer"):
+            return
         if is_fs:
-            self._cancel_inline_edit()
-            self.scrub_popup.hide()
-            self._pre_fs_sidebar = self.transcript_panel.isVisible()
-            self.top_bar.setVisible(False)
-            self.controls_bar.setVisible(False)
-            self.btn_transcript.blockSignals(True)
-            self.btn_transcript.setChecked(False)
-            self.btn_transcript.blockSignals(False)
-            self.transcript_panel.setVisible(False)
-            self.player_layout.setContentsMargins(0, 0, 0, 0)
-            self.player_layout.setSpacing(0)
+            if not self.render_view.is_sbs_active():
+                self._pre_fs_sidebar = self.transcript_panel.isVisible()
             self.controls_bar.layout().setContentsMargins(12, 4, 12, 8)
-            self._fs_hide_timer.start()
+            self._sync_chrome_visibility()
+            if not self.render_view.is_sbs_active():
+                self._fs_hide_timer.start()
         else:
             self._fs_hide_timer.stop()
-            self.render_view.unsetCursor()
-            self.player_layout.setContentsMargins(8, 8, 6, 8)
-            self.player_layout.setSpacing(4)
+            if not self.render_view.is_sbs_active():
+                self.render_view.unsetCursor()
             self.controls_bar.layout().setContentsMargins(0, 2, 0, 0)
-            self.top_bar.setVisible(True)
-            self.controls_bar.setVisible(True)
-            self.btn_transcript.blockSignals(True)
-            self.btn_transcript.setChecked(self._pre_fs_sidebar)
-            self.btn_transcript.blockSignals(False)
-            self.transcript_panel.setVisible(self._pre_fs_sidebar)
+            self._sync_chrome_visibility()
         self._update_keep_above()
         self.render_view.refresh_overlay()
 
     def _on_fs_pointer_moved(self, y: int, view_h: int) -> None:
-        if not self.isFullScreen():
+        if self.render_view.is_sbs_active():
             return
-        self.render_view.unsetCursor()
-        if view_h > 0 and y >= view_h - 90:
+        is_fs = self.isFullScreen()
+        if not is_fs and not self._minimal_view:
+            return
+        if is_fs:
+            self.render_view.unsetCursor()
+            if view_h > 0 and y >= view_h - 90:
+                self.controls_bar.setVisible(True)
+            self._fs_hide_timer.start()
+        elif self._minimal_view and view_h > 0 and y >= view_h - 90:
             self.controls_bar.setVisible(True)
-        self._fs_hide_timer.start()
+            self._minimal_hide_timer.start()
 
     def _on_fs_hide_timeout(self) -> None:
-        if not self.isFullScreen():
+        if not self.isFullScreen() or self.render_view.is_sbs_active():
             return
         if (
             self._dragging_slider
@@ -4316,6 +5801,22 @@ class SrtMpvPlayer(QMainWindow):
         self.top_bar.setVisible(False)
         self.render_view.setCursor(Qt.CursorShape.BlankCursor)
 
+    def _on_minimal_hide_timeout(self) -> None:
+        if self.isFullScreen() or not self._minimal_view or self.render_view.is_sbs_active():
+            return
+        if (
+            self._dragging_slider
+            or self.controls_bar.underMouse()
+            or self.transcript_panel.underMouse()
+            or self.rate_combo.view().isVisible()
+            or QApplication.activePopupWidget() is not None
+        ):
+            self._minimal_hide_timer.start()
+            return
+        self.scrub_popup.hide()
+        self.controls_bar.setVisible(False)
+        self.top_bar.setVisible(False)
+
     def toggle_subtitles(self) -> None:
         self._show_subtitles = not self._show_subtitles
         if self._embedded_sub_active:
@@ -4323,6 +5824,7 @@ class SrtMpvPlayer(QMainWindow):
             self.render_view.set_show_subtitles(False)
         else:
             self.render_view.set_show_subtitles(self._show_subtitles)
+        self.render_view.update_sbs_hud_state(show_subs=self._show_subtitles)
         self._show_hud("Subtitles: ON" if self._show_subtitles else "Subtitles: OFF")
 
     def select_audio_track(self, track_id: int | str) -> None:
@@ -4354,6 +5856,301 @@ class SrtMpvPlayer(QMainWindow):
         )
         self._show_hud("Muted" if self._muted else f"Vol: {int(round(self._volume * 100))}%")
         self._emit_mpris({"Volume": 0.0 if self._muted else self._volume})
+
+    def toggle_auto_transcribe(self) -> None:
+        self._auto_transcribe = not self._auto_transcribe
+        self.settings.setValue("auto_transcribe", self._auto_transcribe)
+        self._show_hud("Auto-Transcribe: ON" if self._auto_transcribe else "Auto-Transcribe: OFF")
+
+    def set_sbs_mode(self, mode: str) -> None:
+        if mode not in ("auto", "force", "off"):
+            return
+        self._sbs_mode = mode
+        self.settings.setValue("sbs_mode", self._sbs_mode)
+        self._update_sbs_state()
+        label = {"auto": "Auto", "force": "Dual-Eye", "off": "Off"}[mode]
+        self._show_hud(f"3D SBS Subs: {label}")
+
+    def set_sbs_depth_px(self, px: int) -> None:
+        self._sbs_depth_px = max(-48, min(48, int(px)))
+        self.settings.setValue("sbs_depth_px", self._sbs_depth_px)
+        self.render_view.set_sbs_depth_px(self._sbs_depth_px)
+        self.render_view.update_sbs_hud_state(sbs_depth_px=self._sbs_depth_px)
+        self._show_hud(f"3D SBS Depth: {self._sbs_depth_px:+d}px")
+
+    def _update_sbs_state(self) -> None:
+        if self._sbs_mode == "force":
+            active = True
+        elif self._sbs_mode == "off":
+            active = False
+        else:
+            try:
+                vp = self.mpv.video_params
+            except Exception:
+                vp = None
+            active = detect_sbs_video(self.current_media, vp)
+        was_active = self.render_view.is_sbs_active()
+        self.render_view.set_sbs_active(active)
+        self.render_view.update_sbs_hud_state(
+            pos_ms=self.current_pos_ms(),
+            duration_ms=self._duration_ms,
+            paused=self._paused,
+            rate=self._playback_rate,
+            show_subs=self._show_subtitles,
+            font_px=self._sub_font_px,
+            sbs_mode=self._sbs_mode,
+            sbs_depth_px=self._sbs_depth_px,
+            is_fullscreen=self.isFullScreen(),
+        )
+        if active != was_active:
+            self._sync_chrome_visibility()
+            if active:
+                self._show_hud("3D SBS HUD active — move mouse, right-click, or press C")
+
+    def _video_display_size(self) -> tuple[float, float] | None:
+        try:
+            vp = self.mpv.video_params
+        except Exception:
+            vp = None
+        if not isinstance(vp, dict):
+            return None
+        vw = vp.get("dw") or vp.get("w")
+        vh = vp.get("dh") or vp.get("h")
+        if not vw or not vh:
+            return None
+        vw_f = float(vw)
+        vh_f = float(vh)
+        try:
+            rotate = int(vp.get("rotate") or 0) % 360
+        except (TypeError, ValueError):
+            rotate = 0
+        if rotate in (90, 270):
+            vw_f, vh_f = vh_f, vw_f
+        if vw_f <= 0 or vh_f <= 0:
+            return None
+        return (vw_f, vh_f)
+
+    def _update_video_aspect_ratio(self) -> None:
+        dims = self._video_display_size()
+        self._video_ar = (dims[0] / dims[1]) if dims is not None else None
+
+    def _schedule_aspect_snap(self) -> None:
+        if (
+            self._closing
+            or self._resizing_for_aspect
+            or not self._fit_window_to_video
+            or self.isFullScreen()
+            or self.isMaximized()
+            or self._video_ar is None
+            or not self.render_view.has_video()
+        ):
+            return
+        self._aspect_resize_timer.start()
+
+    def _chrome_size(self) -> tuple[int, int, int, int]:
+        m = self.player_layout.contentsMargins()
+        spacing = max(0, self.player_layout.spacing())
+        player_chrome_w = m.left() + m.right()
+        sidebar_visible = not self.transcript_panel.isHidden()
+        if sidebar_visible:
+            sidebar_w = self.transcript_panel.width()
+            if sidebar_w < 80 or sidebar_w == 640:
+                sizes = self.splitter.sizes()
+                sidebar_w = sizes[1] if len(sizes) == 2 and sizes[1] >= 80 else 340
+            handle_w = self.splitter.handleWidth()
+        else:
+            sidebar_w = 0
+            handle_w = 0
+        chrome_w = player_chrome_w + sidebar_w + handle_w
+
+        top_vis = not self.top_bar.isHidden()
+        ctrl_vis = not self.controls_bar.isHidden()
+        top_h = self.top_bar.sizeHint().height() if top_vis else 0
+        ctrl_h = self.controls_bar.sizeHint().height() if ctrl_vis else 0
+        visible_rows = 1 + (1 if top_vis else 0) + (1 if ctrl_vis else 0)
+        chrome_h = m.top() + m.bottom() + top_h + ctrl_h + spacing * (visible_rows - 1)
+        return (chrome_w, chrome_h, player_chrome_w, sidebar_w)
+
+    def _apply_viewport_size(self, target_vw: int, target_vh: int, center: bool = False) -> None:
+        screen = self.screen() or (self.windowHandle().screen() if self.windowHandle() else None)
+        if screen is None:
+            return
+        avail = screen.availableGeometry()
+        self._aspect_resize_timer.stop()
+        self.player_layout.activate()
+        chrome_w, chrome_h, player_chrome_w, sidebar_w = self._chrome_size()
+        sidebar_visible = self.transcript_panel.isVisible()
+
+        # Clamp proportionally so the viewport keeps the exact video aspect ratio.
+        max_vw = max(160, avail.width() - chrome_w)
+        max_vh = max(120, avail.height() - chrome_h)
+        ar = target_vw / float(max(1, target_vh))
+        scale = min(1.0, max_vw / float(max(1, target_vw)), max_vh / float(max(1, target_vh)))
+        vw = max(160, int(round(target_vw * scale)))
+        vh = max(120, int(round(target_vh * scale)))
+        # Respect the window's actual minimum width/height while keeping aspect ratio.
+        min_vw = max(160, self.minimumSizeHint().width() - chrome_w)
+        min_vh = max(120, self.render_view.minimumHeight())
+        if vw < min_vw:
+            vw = min(max_vw, min_vw)
+            vh = min(max_vh, max(min_vh, int(round(vw / ar))))
+        elif vh < min_vh:
+            vh = min(max_vh, min_vh)
+            vw = min(max_vw, max(min_vw, int(round(vh * ar))))
+        target_w = min(avail.width(), vw + chrome_w)
+        target_h = min(avail.height(), vh + chrome_h)
+
+        if abs(target_w - self.width()) <= 2 and abs(target_h - self.height()) <= 2:
+            return
+
+        self._resizing_for_aspect = True
+        self._last_programmatic_resize = (target_w, target_h)
+        try:
+            self.resize(target_w, target_h)
+            if sidebar_visible:
+                self.splitter.setSizes([vw + player_chrome_w, sidebar_w])
+            if center:
+                x = avail.x() + max(0, (avail.width() - target_w) // 2)
+                y = avail.y() + max(0, (avail.height() - target_h) // 2)
+                self.move(x, y)
+        finally:
+            self._resizing_for_aspect = False
+
+    def _verify_initial_fit(self) -> None:
+        target = self._initial_fit_target
+        self._initial_fit_target = None
+        if (
+            target is None
+            or self._closing
+            or not self._fit_window_to_video
+            or self.isFullScreen()
+            or self.isMaximized()
+            or not self.render_view.has_video()
+        ):
+            return
+        self._apply_viewport_size(target[0], target[1], center=False)
+
+    def _fit_window_to_current_video(self) -> None:
+        if not self._fit_window_to_video or self.isFullScreen() or self.isMaximized():
+            self._fit_pending = False
+            return
+        dims = self._video_display_size()
+        if dims is None:
+            return
+        vw, vh = dims
+        self._video_ar = vw / vh
+        self._video_zoom_pct = 100
+        self._fit_pending = False
+        target_vw = int(round(vw))
+        target_vh = int(round(vh))
+        self._initial_fit_target = (target_vw, target_vh)
+        self._apply_viewport_size(target_vw, target_vh, center=True)
+        # Re-apply once after Wayland's initial configure settles if the compositor overrode the size.
+        QTimer.singleShot(150, self._verify_initial_fit)
+
+    def set_video_zoom(self, percent: int) -> None:
+        pct = int(percent)
+        if pct not in VIDEO_ZOOM_PRESETS:
+            return
+        dims = self._video_display_size()
+        if dims is None or not self.render_view.has_video():
+            self._show_hud("No video loaded")
+            return
+        if self.isFullScreen() or self.isMaximized():
+            self._show_hud(f"Zoom: {pct}% (exit fullscreen/maximized to resize)")
+            return
+        self._initial_fit_target = None
+        self._video_zoom_pct = pct
+        vw, vh = dims
+        self._video_ar = vw / vh
+        scale = pct / 100.0
+        target_vw = max(160, int(round(vw * scale)))
+        target_vh = max(120, int(round(vh * scale)))
+        self._apply_viewport_size(target_vw, target_vh, center=False)
+        self._show_hud(f"Zoom: {pct}%")
+
+    def _snap_window_to_video_aspect(self) -> None:
+        if (
+            self._closing
+            or self._resizing_for_aspect
+            or not self._fit_window_to_video
+            or self.isFullScreen()
+            or self.isMaximized()
+            or self._video_ar is None
+            or not self.render_view.has_video()
+        ):
+            return
+        ar = self._video_ar
+        cur_vw = max(1, self.render_view.width())
+        cur_vh = max(1, self.render_view.height())
+        if abs((cur_vw / cur_vh) - ar) / ar < 0.008:
+            return
+        if self._resize_axis_hint == "h":
+            target_vh = cur_vh
+            target_vw = max(1, int(round(cur_vh * ar)))
+        else:
+            target_vw = cur_vw
+            target_vh = max(1, int(round(cur_vw / ar)))
+        self._apply_viewport_size(target_vw, target_vh, center=False)
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        super().resizeEvent(event)
+        if (
+            self._closing
+            or self._resizing_for_aspect
+            or not self._fit_window_to_video
+            or self.isFullScreen()
+            or self.isMaximized()
+            or self._video_ar is None
+            or not self.render_view.has_video()
+        ):
+            return
+        old = event.oldSize()
+        new = event.size()
+        if self._last_programmatic_resize is not None:
+            exp_w, exp_h = self._last_programmatic_resize
+            if abs(new.width() - exp_w) <= 2 and abs(new.height() - exp_h) <= 2:
+                self._last_programmatic_resize = None
+                return
+            self._last_programmatic_resize = None
+        if old.isValid():
+            dw = abs(new.width() - old.width())
+            dh = abs(new.height() - old.height())
+            if dw != dh:
+                self._resize_axis_hint = "w" if dw > dh else "h"
+        self._aspect_resize_timer.start()
+
+    def _release_transcribe_lock(self) -> None:
+        self._transcribe_lock.release()
+
+    def _set_transcribe_bar_style(self, queued: bool) -> None:
+        color = "#f59e0b" if queued else "#3b82f6"
+        self.transcribe_bar.setStyleSheet(
+            "QProgressBar { background: #262626; border: none; border-radius: 1px; }"
+            f"QProgressBar::chunk {{ background: {color}; border-radius: 1px; }}"
+        )
+
+    def _cancel_queued_transcription(self) -> None:
+        self._lock_poll_timer.stop()
+        self._queued_transcribe_media = None
+        self.transcribe_bar.setVisible(False)
+        self._set_transcribe_bar_style(queued=False)
+        self._set_status_detail("Queued transcription cancelled")
+        self._show_hud("Cancelled queued transcription")
+
+    def _poll_transcribe_lock(self) -> None:
+        if self._closing or self._queued_transcribe_media is None:
+            self._lock_poll_timer.stop()
+            return
+        if self.current_media != self._queued_transcribe_media:
+            self._queued_transcribe_media = None
+            self._lock_poll_timer.stop()
+            return
+        if self._transcribe_lock.active_pid() is None:
+            media = self._queued_transcribe_media
+            self._queued_transcribe_media = None
+            self._lock_poll_timer.stop()
+            self._start_transcription(media)
 
     def toggle_keep_on_top(self) -> None:
         self._keep_on_top_playing = not self._keep_on_top_playing
@@ -4392,7 +6189,7 @@ class SrtMpvPlayer(QMainWindow):
             return
         self._keep_above_active = enabled
         if QApplication.platformName() == "wayland":
-            kwin_set_keep_above(os.getpid(), enabled)
+            threading.Thread(target=kwin_set_keep_above, args=(os.getpid(), enabled), daemon=True).start()
         else:
             was_visible = self.isVisible()
             self.setWindowFlag(Qt.WindowType.WindowStaysOnTopHint, enabled)
@@ -4453,29 +6250,26 @@ class SrtMpvPlayer(QMainWindow):
 
         do_strip = self._strip_png_metadata
 
-        def _capture_worker() -> None:
-            try:
-                if use_mpv_sub_burn:
-                    self.mpv.command("screenshot-to-file", str(out_path), "subtitles")
-                    ok = out_path.is_file()
-                    if ok and do_strip:
-                        strip_png_metadata(out_path)
-                    self._screenshot_done.emit(str(out_path), ok, True)
-                elif not active_sub:
-                    self.mpv.command("screenshot-to-file", str(out_path), "video")
-                    ok = out_path.is_file()
-                    if ok and do_strip:
-                        strip_png_metadata(out_path)
-                    self._screenshot_done.emit(str(out_path), ok, True)
-                else:
-                    fd, tmp_name = tempfile.mkstemp(prefix="srt_mpv_shot_", suffix=".png")
-                    os.close(fd)
-                    self.mpv.command("screenshot-to-file", tmp_name, "video")
-                    self._screenshot_raw_ready.emit(tmp_name, str(out_path), active_sub)
-            except Exception:
-                self._screenshot_done.emit(str(out_path), False, False)
+        def _finalize_file_shot(path: Path) -> None:
+            ok = path.is_file()
+            if ok and do_strip:
+                threading.Thread(target=strip_png_metadata, args=(path,), daemon=True).start()
+            self._screenshot_done.emit(str(path), ok, True)
 
-        threading.Thread(target=_capture_worker, daemon=True).start()
+        try:
+            if use_mpv_sub_burn:
+                self.mpv.command("screenshot-to-file", str(out_path), "subtitles")
+                QTimer.singleShot(80, lambda p=out_path: _finalize_file_shot(p))
+            elif not active_sub:
+                self.mpv.command("screenshot-to-file", str(out_path), "video")
+                QTimer.singleShot(80, lambda p=out_path: _finalize_file_shot(p))
+            else:
+                fd, tmp_name = tempfile.mkstemp(prefix="srt_mpv_shot_", suffix=".png")
+                os.close(fd)
+                self.mpv.command("screenshot-to-file", tmp_name, "video")
+                QTimer.singleShot(80, lambda t=tmp_name, o=str(out_path), s=active_sub: self._screenshot_raw_ready.emit(t, o, s))
+        except Exception:
+            self._screenshot_done.emit(str(out_path), False, False)
 
     def _burn_and_save_screenshot(self, tmp_path_str: str, out_path_str: str, text: str) -> None:
         tmp_path = Path(tmp_path_str)
@@ -4489,7 +6283,13 @@ class SrtMpvPlayer(QMainWindow):
             self._screenshot_done.emit(str(out_path), False, False)
             return
 
-        burned = burn_subtitle_onto_image(img, text, self.render_view.font())
+        burned = burn_subtitle_onto_image(
+            img,
+            text,
+            self.render_view.font(),
+            sbs=self.render_view.is_sbs_active(),
+            sbs_depth_px=self._sbs_depth_px,
+        )
         self._copy_image_to_clipboard(burned)
 
         do_strip = self._strip_png_metadata
@@ -4518,8 +6318,15 @@ class SrtMpvPlayer(QMainWindow):
             super().keyPressEvent(event)
             return
 
-        if event.key() == Qt.Key.Key_Escape and self.isFullScreen():
-            self.showNormal()
+        if event.key() == Qt.Key.Key_Escape:
+            if self.render_view.close_sbs_menu():
+                event.accept()
+                return
+            if self.isFullScreen():
+                self.showNormal()
+                event.accept()
+                return
+            self.close()
             event.accept()
             return
 
@@ -4542,10 +6349,11 @@ class SrtMpvPlayer(QMainWindow):
             "toggle_sidebar": lambda: self.btn_transcript.setChecked(not self.btn_transcript.isChecked()),
             "toggle_mute": self.toggle_mute,
             "toggle_keep_top": self.toggle_keep_on_top,
-            "toggle_ab_loop": self.toggle_ab_loop,
+            "reveal_file": self.reveal_current_file,
             "screenshot": self.save_screenshot,
             "fullscreen": self.toggle_fullscreen,
             "fs_controls": self._toggle_fs_controls,
+            "minimal_view": self.toggle_minimal_view,
             "speed_down": lambda: self._step_playback_rate(-1),
             "speed_up": lambda: self._step_playback_rate(1),
             "font_up": lambda: self._adjust_font_size(2),
@@ -4560,10 +6368,9 @@ class SrtMpvPlayer(QMainWindow):
         }
 
         for act_name, handler in actions.items():
-            bound = self._hotkeys.get(act_name, "").strip()
-            if not bound:
+            target = self._hotkey_seqs.get(act_name)
+            if target is None:
                 continue
-            target = QKeySequence(bound)
             if any(s.matches(target) == QKeySequence.SequenceMatch.ExactMatch for s in seqs):
                 handler()
                 event.accept()
@@ -4584,6 +6391,9 @@ class SrtMpvPlayer(QMainWindow):
         super().keyPressEvent(event)
 
     def _toggle_fs_controls(self) -> None:
+        if self.render_view.is_sbs_active():
+            self.render_view.toggle_sbs_hud()
+            return
         if not self.isFullScreen():
             return
         show = not self.controls_bar.isVisible()
@@ -4594,7 +6404,9 @@ class SrtMpvPlayer(QMainWindow):
 
     def _adjust_font_size(self, delta: int) -> None:
         self._sub_font_px = max(14, min(48, self._sub_font_px + delta))
+        self.settings.setValue("sub_font_px", self._sub_font_px)
         self.render_view.set_font_px(self._sub_font_px)
+        self.render_view.update_sbs_hud_state(font_px=self._sub_font_px)
         self._show_hud(f"Font: {self._sub_font_px}px")
 
     def _step_playback_rate(self, direction: int) -> None:
@@ -4607,6 +6419,7 @@ class SrtMpvPlayer(QMainWindow):
         if abs(clamped - self._playback_rate) < 1e-3:
             return
         self._playback_rate = clamped
+        self.render_view.update_sbs_hud_state(rate=self._playback_rate)
         self.mpv.speed = clamped
         nearest_idx = min(range(len(PLAYBACK_RATES)), key=lambda i: abs(PLAYBACK_RATES[i] - clamped))
         self.rate_combo.blockSignals(True)
@@ -4770,7 +6583,7 @@ class SrtMpvPlayer(QMainWindow):
                 return
             if self._duration_ms > 0:
                 ms_per_unit = 35.0 if px_mode else 300.0
-                delta_ms = int(dx * ms_per_unit * self.gesture_sign)
+                delta_ms = int(dx * ms_per_unit * self.scrub_gesture_sign)
                 base = self._pending_seek_ms if self._pending_seek_ms is not None else self.current_pos_ms()
                 target = max(0, min(self._duration_ms, base + delta_ms))
                 self._pending_seek_ms = target
@@ -4781,7 +6594,7 @@ class SrtMpvPlayer(QMainWindow):
                     self._seek_commit_timer.start()
         elif self._gesture_axis == "y":
             step = 0.004 if px_mode else 0.005
-            self.set_volume(self._volume + dy * step * self.gesture_sign)
+            self.set_volume(self._volume + dy * step * self.volume_gesture_sign)
             self._show_hud(f"Vol: {int(round(self._volume * 100))}%")
 
         event.accept()
@@ -4790,17 +6603,25 @@ class SrtMpvPlayer(QMainWindow):
         exts = " ".join(f"*{e}" for e in sorted(MEDIA_EXTS))
         audio_exts = " ".join(f"*{e}" for e in sorted(AUDIO_EXTS))
         video_exts = " ".join(f"*{e}" for e in sorted(VIDEO_EXTS))
-        path_str, _ = QFileDialog.getOpenFileName(
-            self,
-            "Open Media File",
-            "",
-            f"Media Files ({exts});;Video Files ({video_exts});;Audio Files ({audio_exts});;All Files (*)",
-        )
+        self.render_view.unsetCursor()
+        try:
+            path_str, _ = QFileDialog.getOpenFileName(
+                self,
+                "Open Media File",
+                "",
+                f"Media Files ({exts});;Video Files ({video_exts});;Audio Files ({audio_exts});;All Files (*)",
+            )
+        finally:
+            if self.render_view.is_sbs_active():
+                self.render_view.setCursor(Qt.CursorShape.BlankCursor)
         if path_str:
             self.load_media(Path(path_str))
 
     def _stop_worker(self) -> None:
+        self._lock_poll_timer.stop()
+        self._queued_transcribe_media = None
         if self._worker is None:
+            self._release_transcribe_lock()
             return
         old = self._worker
         self._worker = None
@@ -4818,55 +6639,64 @@ class SrtMpvPlayer(QMainWindow):
         self._util_label = ""
         self.transcribe_bar.setVisible(False)
         self.seek_slider.set_buffer_value(0)
+        self._release_transcribe_lock()
+
+    def _ensure_model_downloaded(self, model_size: str) -> None:
+        if find_ggml_model(model_size) is not None:
+            self._show_hud(f"Model ready: {model_size}")
+            return
+        self._set_status_detail(f"Downloading ggml-{model_size}.bin...")
+        self._show_hud(f"Downloading {model_size}...")
+        self._set_transcribe_bar_style(queued=False)
+        self.transcribe_bar.setRange(0, 0)
+        self.transcribe_bar.setVisible(True)
+
+        def _dl_thread() -> None:
+            try:
+                dest = download_ggml_model(model_size)
+                QTimer.singleShot(
+                    0,
+                    lambda p=dest: (
+                        self.transcribe_bar.setVisible(False),
+                        self._set_status_detail(f"Downloaded {p.name}"),
+                        self._show_hud(f"Ready: {p.name}"),
+                    ),
+                )
+            except Exception as exc:
+                QTimer.singleShot(
+                    0,
+                    lambda e=str(exc): (
+                        self.transcribe_bar.setVisible(False),
+                        self._set_status_detail(f"Model download failed: {e}"),
+                        self._show_hud("Model download failed"),
+                    ),
+                )
+
+        threading.Thread(target=_dl_thread, daemon=True).start()
 
     def _create_worker(self, media_path: Path) -> BaseWhisperWorker | None:
         cli_path = find_whisper_cli(self.whisper_cli_arg)
+        if not cli_path:
+            self._set_status_detail(
+                "whisper-cli not found (pass --whisper-cli or build ~/whisper.cpp/build/bin/whisper-cli)"
+            )
+            return None
         model_path = find_ggml_model(self.model_size, self.whisper_model_arg)
-
-        use_wcpp = (
-            self.backend == "whisper-cpp"
-            or (
-                self.backend == "auto"
-                and (
-                    self.device_pref in ("vulkan", "sycl")
-                    or (cli_path is not None and model_path is not None)
-                )
-            )
-        )
-
-        if use_wcpp:
-            if not cli_path:
-                self._set_status_detail(
-                    "whisper-cli not found (pass --whisper-cli or build ~/whisper.cpp/build/bin/whisper-cli)"
-                )
-                return None
-            if not model_path:
-                self._set_status_detail(
-                    f"GGML model 'ggml-{self.model_size}.bin' not found (pass --whisper-model or download it)"
-                )
-                return None
-            return WhisperCppWorker(
-                media_path=media_path,
-                cli_path=cli_path,
-                model_path=model_path,
-                device_pref=self.device_pref,
-                language=self._whisper_lang,
-                srt_mode=self._srt_export_mode,
-                embed_mode=self._video_embed_mode,
-                fallback_dir=self._subtitled_dir,
-            )
-
-        return FasterWhisperWorker(
+        worker = WhisperCppWorker(
             media_path=media_path,
-            model_size=self.model_size,
+            cli_path=cli_path,
+            model_path=model_path if model_path is not None else Path(f"ggml-{self.model_size}.bin"),
             device_pref=self.device_pref,
-            model_cache=self._model_cache,
-            model_lock=self._model_lock,
             language=self._whisper_lang,
             srt_mode=self._srt_export_mode,
             embed_mode=self._video_embed_mode,
             fallback_dir=self._subtitled_dir,
         )
+        worker.model_size = self.model_size
+        worker.download_missing_model = model_path is None and not self.whisper_model_arg
+        if worker.download_missing_model:
+            worker.model_path = None
+        return worker
 
     def _update_transcribe_bar(self) -> None:
         if not self.transcribe_bar.isVisible():
@@ -4894,8 +6724,24 @@ class SrtMpvPlayer(QMainWindow):
         self._rebuild_transcript()
         self._emit_mpris({"CanGoNext": False, "CanGoPrevious": False})
 
+        if not self._transcribe_lock.try_acquire():
+            holder = self._transcribe_lock.active_pid()
+            who = f" (PID {holder})" if holder and holder > 0 else ""
+            self._queued_transcribe_media = media_path
+            self._set_status_detail(f"Waiting for another instance to finish transcribing{who}...")
+            self._set_transcribe_bar_style(queued=True)
+            self.transcribe_bar.setRange(0, 0)
+            self.transcribe_bar.setVisible(True)
+            if holder != self._last_lock_holder:
+                self._last_lock_holder = holder
+                self._show_hud("Queued: Whisper busy in another window")
+            self._lock_poll_timer.start()
+            return
+        self._last_lock_holder = None
+
         worker = self._create_worker(media_path)
         if worker is None:
+            self._release_transcribe_lock()
             return
 
         worker.cue_ready.connect(self._on_live_cue)
@@ -4905,6 +6751,7 @@ class SrtMpvPlayer(QMainWindow):
         worker.done.connect(self._on_transcription_done)
         worker.failed.connect(self._on_transcription_failed)
         self._worker = worker
+        self._set_transcribe_bar_style(queued=False)
         self.transcribe_bar.setRange(0, 0)
         self.transcribe_bar.setVisible(True)
         worker.start()
@@ -4951,6 +6798,7 @@ class SrtMpvPlayer(QMainWindow):
         self._sync_subtitle()
 
     def _on_transcription_done(self, count: int, srt_label: str) -> None:
+        self._release_transcribe_lock()
         self._util_label = ""
         self.transcribe_bar.setVisible(False)
         self.seek_slider.set_buffer_value(self.seek_slider.maximum())
@@ -4960,10 +6808,25 @@ class SrtMpvPlayer(QMainWindow):
         self._show_hud(f"Saved {srt_label}")
 
     def _on_transcription_failed(self, err: str) -> None:
+        self._release_transcribe_lock()
         self._util_label = ""
         self.transcribe_bar.setVisible(False)
         self.seek_slider.set_buffer_value(0)
         self._set_status_detail(f"Transcribe error: {err}")
+
+    def _record_recent_file(self, path: Path) -> None:
+        if self._recent_files_limit <= 0:
+            return
+        p_str = str(path.resolve())
+        self._recent_files = [p for p in self._recent_files if p != p_str]
+        self._recent_files.insert(0, p_str)
+        self._recent_files = self._recent_files[: self._recent_files_limit]
+        self.settings.setValue("recent_files", self._recent_files)
+
+    def _clear_recent_files(self) -> None:
+        self._recent_files.clear()
+        self.settings.setValue("recent_files", [])
+        self._show_hud("Recent files cleared")
 
     def load_media(self, path: Path, force_transcribe: bool = False) -> None:
         if not path.is_file():
@@ -4977,6 +6840,9 @@ class SrtMpvPlayer(QMainWindow):
         self._cancel_inline_edit()
         self.scrub_popup.hide()
         self._hover_state = None
+        self._thumb_debounce_timer.stop()
+        self._reembed_debounce_timer.stop()
+        self._pending_thumb_req = None
         self._thumb_worker.cancel_current()
         self._thumb_cache.clear()
         self._edit_undo_stack.clear()
@@ -4994,9 +6860,14 @@ class SrtMpvPlayer(QMainWindow):
         self._util_label = ""
         self._embedded_sub_active = False
         self.current_media = path.resolve()
+        self._record_recent_file(self.current_media)
         self._srt_path = None
         is_video_ext = self.current_media.suffix.lower() in VIDEO_EXTS
+        self._video_ar = None
+        self._video_zoom_pct = 100
+        self._fit_pending = self._fit_window_to_video and is_video_ext
         self.render_view.set_has_video(is_video_ext)
+        self._update_sbs_state()
         self.render_view.set_subtitle("", placeholder=False)
         self.render_view.set_show_subtitles(self._show_subtitles)
         self.setWindowTitle(f"{path.name} — SRT MPV Player")
@@ -5015,14 +6886,26 @@ class SrtMpvPlayer(QMainWindow):
             self.max_cue_dur = max((c.end_ms - c.start_ms for c in self.cues), default=0)
             self._rebuild_transcript()
             self._set_status_detail(f"Loaded {len(self.cues)} cues from {srt_path.name}")
-        else:
+        elif force_transcribe or self._auto_transcribe:
             self._start_transcription(self.current_media)
+        else:
+            self.cues = []
+            self.cue_starts = []
+            self.max_cue_dur = 0
+            self._rebuild_transcript()
+            self._set_status_detail("No .srt found (auto-transcribe off — right-click to transcribe)")
 
+        self._playback_rate = 1.0
+        self.rate_combo.blockSignals(True)
+        default_rate_idx = min(range(len(PLAYBACK_RATES)), key=lambda i: abs(PLAYBACK_RATES[i] - 1.0))
+        self.rate_combo.setCurrentIndex(default_rate_idx)
+        self.rate_combo.blockSignals(False)
         self.mpv.sid = "no"
         self.mpv.command("loadfile", str(self.current_media), "replace")
         self.mpv.pause = False
-        self.mpv.speed = self._playback_rate
+        self.mpv.speed = 1.0
         self._refresh_playback_ui()
+        self._emit_mpris({"Rate": 1.0})
 
         self._emit_mpris(
             {
@@ -5119,7 +7002,26 @@ class SrtMpvPlayer(QMainWindow):
         self._update_transcribe_bar()
         self._emit_mpris({"Metadata": self.mpris_metadata(), "CanSeek": duration_ms > 0})
 
+    def _on_seek_drag(self, pos_ms: int) -> None:
+        self._update_time_label(pos_ms, self._duration_ms)
+        self._drag_seek_ms = pos_ms
+        if not self._drag_seek_timer.isActive():
+            self._drag_seek_timer.start()
+
+    def _commit_drag_seek(self) -> None:
+        target = self._drag_seek_ms
+        self._drag_seek_ms = None
+        if target is None or self.current_media is None:
+            return
+        clamped = max(0, min(self._duration_ms, target)) if self._duration_ms > 0 else max(0, target)
+        try:
+            self.mpv.command("seek", clamped / 1000.0, "absolute", "keyframes")
+        except Exception:
+            pass
+
     def _on_seek_release(self) -> None:
+        self._drag_seek_timer.stop()
+        self._drag_seek_ms = None
         self._dragging_slider = False
         self.seek_to(self.seek_slider.value())
 
@@ -5133,6 +7035,18 @@ class SrtMpvPlayer(QMainWindow):
 
         if self._duration_ms > 0:
             self.render_view.set_progress_ratio(pos / self._duration_ms)
+        if self.render_view.is_sbs_active():
+            self.render_view.update_sbs_hud_state(
+                pos_ms=pos,
+                duration_ms=self._duration_ms,
+                paused=self._paused,
+                rate=self._playback_rate,
+                show_subs=self._show_subtitles,
+                font_px=self._sub_font_px,
+                sbs_mode=self._sbs_mode,
+                sbs_depth_px=self._sbs_depth_px,
+                is_fullscreen=self.isFullScreen(),
+            )
 
         if not self.cues:
             return
@@ -5239,7 +7153,48 @@ class SrtMpvPlayer(QMainWindow):
         else:
             event.ignore()
 
+    def _extract_dropped_videos(self, mime) -> list[Path]:
+        if not mime.hasUrls():
+            return []
+        videos: list[Path] = []
+        for url in mime.urls():
+            if not url.isLocalFile():
+                continue
+            path = Path(url.toLocalFile())
+            if path.is_file() and path.suffix.lower() in VIDEO_EXTS:
+                videos.append(path)
+        return videos
+
+    def _launch_compare_subprocess(self, videos: list[Path]) -> bool:
+        pair = [str(p.resolve()) for p in videos[:2]]
+        compare_bin = shutil.which("srt-mpv-compare") or shutil.which("srt-mpv-compare.exe")
+        sibling = Path(__file__).resolve().parent / "srt_mpv_compare.py"
+        if compare_bin:
+            cmd = [compare_bin, "--hwdec", self.hwdec_pref, *pair]
+        elif sibling.is_file():
+            cmd = [sys.executable, str(sibling), "--hwdec", self.hwdec_pref, *pair]
+        else:
+            self._show_hud("srt-mpv-compare not found")
+            return False
+        try:
+            if sys.platform == "win32":
+                flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                subprocess.Popen(cmd, creationflags=flags)
+            else:
+                subprocess.Popen(cmd, start_new_session=True)
+            extra = f" (first 2 of {len(videos)})" if len(videos) > 2 else ""
+            self._show_hud(f"Opened Compare window{extra}")
+            return True
+        except OSError as exc:
+            self._show_hud(f"Compare launch failed: {exc}")
+            return False
+
     def dropEvent(self, event: QDropEvent) -> None:
+        videos = self._extract_dropped_videos(event.mimeData())
+        if len(videos) >= 2:
+            event.acceptProposedAction()
+            self._launch_compare_subprocess(videos)
+            return
         media, srt = self._classify_dropped_files(event.mimeData())
         if media is not None:
             event.acceptProposedAction()
@@ -5261,12 +7216,20 @@ class SrtMpvPlayer(QMainWindow):
             self._seek_commit_timer,
             self._hud_clear_timer,
             self._fs_hide_timer,
+            self._minimal_hide_timer,
+            self._lock_poll_timer,
+            self._thumb_debounce_timer,
+            self._reembed_debounce_timer,
+            self._drag_seek_timer,
+            self._aspect_resize_timer,
+            self.render_view._sbs_cursor_timer,
+            self.render_view._sbs_hud_hide_timer,
         ):
             timer.stop()
         self._cancel_inline_edit()
         self.scrub_popup.hide()
         self.settings.setValue("volume", self._volume)
-        self.settings.setValue("rate", self._playback_rate)
+        self.settings.setValue("rate", 1.0)
         self.settings.setValue("sub_font_px", self._sub_font_px)
         self.settings.setValue("show_subtitles", self._show_subtitles)
         self.settings.setValue("show_transcript", self._pre_fs_sidebar)
@@ -5334,7 +7297,7 @@ def main() -> None:
     parser.add_argument(
         "--backend",
         default=None,
-        choices=["auto", "whisper-cpp", "faster-whisper"],
+        choices=["auto", "whisper-cpp"],
         help="Override transcription backend for this session",
     )
     parser.add_argument("--model", default=None, help="Override model name or .bin path for this session")
@@ -5358,7 +7321,8 @@ def main() -> None:
     parser.add_argument("--whisper-model", type=Path, default=None, help="Path to GGML .bin model file")
     parser.add_argument("--force-transcribe", action="store_true", help="Ignore existing .srt and re-transcribe")
     parser.add_argument("--invert-gestures", action="store_true", default=None, help="Invert two-finger scrub/volume direction")
-    parser.add_argument("--new-instance", action="store_true", help="Always spawn a separate window")
+    parser.add_argument("--new-instance", action="store_true", help="Always spawn a separate window (default)")
+    parser.add_argument("--reuse-instance", action="store_true", help="Forward file to an existing window instead of opening a new one")
     args = parser.parse_args()
 
     gl_fmt = QSurfaceFormat()
@@ -5369,9 +7333,16 @@ def main() -> None:
     app = QApplication(sys.argv)
     app.setDesktopFileName("srt-mpv-player")
     app.setWindowIcon(load_app_icon())
-    locale.setlocale(locale.LC_NUMERIC, "C")
+    try:
+        locale.setlocale(locale.LC_NUMERIC, "C")
+    except locale.Error:
+        pass
 
-    if not args.new_instance and forward_to_existing_instance(args.file):
+    reuse_pref = QSettings("srt-mpv-player", "srt-mpv-player").value(
+        "reuse_existing_instance", False, type=bool
+    )
+    should_reuse = (args.reuse_instance or reuse_pref) and not args.new_instance
+    if should_reuse and forward_to_existing_instance(args.file):
         sys.exit(0)
 
     win = SrtMpvPlayer(

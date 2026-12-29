@@ -1,5 +1,8 @@
 __pycache__/
 *.py[cod]
 .venv/
+.venv-live3d/
+.directory
+*.bak.*
 *.tmp
 *~
