@@ -1,0 +1,29 @@
+SRT MPV Player — Licensing & Third-Party Notices
+=================================================
+
+This repository was relicensed from MIT to GNU GPLv3 (GPL-3.0-or-later) to
+make bundling prebuilt GPL-licensed multimedia dependencies (libmpv and FFmpeg
+with libx264/libx265) straightforward in single-download release packages.
+
+Bundled Windows Dependencies
+----------------------------
+1. libmpv (libmpv-2.dll)
+   - Upstream project: mpv (https://mpv.io/)
+   - Windows build source: https://github.com/shinchiro/mpv-winbuild-cmake
+   - License: GPLv2+ / GPLv3 (see mpv upstream repository)
+
+2. FFmpeg (ffmpeg.exe, ffprobe.exe)
+   - Upstream project: FFmpeg (https://ffmpeg.org/)
+   - Windows GPL build source: https://github.com/BtbN/FFmpeg-Builds
+   - Includes libx264 / libx265 encoders under GPLv2+ / GPLv3
+   - License: GPLv3
+
+3. Python runtime libraries
+   - PyQt6 (GPLv3 / Riverbank Commercial)
+   - python-mpv (GPLv2+ / LGPLv2+)
+   - NumPy (BSD-3-Clause)
+   - PyOpenGL (BSD-style)
+   - ONNX Runtime / DirectML (MIT)
+
+Full source code for srt-mpv-player is available at:
+https://github.com/cmorche/srt-mpv-player

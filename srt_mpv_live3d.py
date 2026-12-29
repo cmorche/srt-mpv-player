@@ -29,8 +29,8 @@ if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "wayland"
 
 if sys.platform == "win32":
-    _here = str(Path(__file__).resolve().parent)
-    os.environ["PATH"] = _here + os.pathsep + os.environ.get("PATH", "")
+    _base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    os.environ["PATH"] = os.pathsep.join([str(_base), str(_base.parent), os.environ.get("PATH", "")])
 
 import numpy as np
 import onnxruntime as ort

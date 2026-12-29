@@ -23,6 +23,36 @@ jobs:
           python -m pip install --upgrade pip
           pip install PyQt6 python-mpv numpy PyOpenGL onnxruntime-directml pyinstaller
 
+      - name: Download libmpv-2.dll and FFmpeg (GPL)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path thirdparty | Out-Null
+
+          # 1. Fetch latest libmpv-2.dll from shinchiro/mpv-winbuild-cmake
+          $mpvRelease = Invoke-RestMethod -Uri "https://api.github.com/repos/shinchiro/mpv-winbuild-cmake/releases/latest" -Headers @{ "User-Agent" = "srt-mpv-player-ci" }
+          $mpvAsset = $mpvRelease.assets | Where-Object { $_.name -match "^mpv-dev-x86_64-\d+\.7z$" } | Select-Object -First 1
+          if (-not $mpvAsset) {
+            $mpvAsset = $mpvRelease.assets | Where-Object { $_.name -match "^mpv-dev-x86_64.*\.7z$" -and $_.name -notmatch "v3" } | Select-Object -First 1
+          }
+          if (-not $mpvAsset) { throw "Could not find mpv-dev-x86_64 asset in latest release." }
+          Write-Host "Downloading $($mpvAsset.name)..."
+          Invoke-WebRequest -Uri $mpvAsset.browser_download_url -OutFile "thirdparty/mpv-dev.7z"
+          7z x "thirdparty/mpv-dev.7z" -o"thirdparty/mpv" -y | Out-Null
+          $libmpv = Get-ChildItem -Path "thirdparty/mpv" -Filter "libmpv-2.dll" -Recurse | Select-Object -First 1
+          if (-not $libmpv) { throw "libmpv-2.dll not found in extracted archive." }
+          Copy-Item $libmpv.FullName -Destination "thirdparty/libmpv-2.dll" -Force
+
+          # 2. Fetch latest Windows x64 GPL FFmpeg (includes libx264 / libx265)
+          Write-Host "Downloading FFmpeg GPL win64 build..."
+          Invoke-WebRequest -Uri "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-gpl.zip" -OutFile "thirdparty/ffmpeg.zip"
+          Expand-Archive -Path "thirdparty/ffmpeg.zip" -DestinationPath "thirdparty/ffmpeg" -Force
+          $ff = Get-ChildItem -Path "thirdparty/ffmpeg" -Filter "ffmpeg.exe" -Recurse | Select-Object -First 1
+          $fp = Get-ChildItem -Path "thirdparty/ffmpeg" -Filter "ffprobe.exe" -Recurse | Select-Object -First 1
+          if (-not $ff -or -not $fp) { throw "ffmpeg.exe or ffprobe.exe not found." }
+          Copy-Item $ff.FullName -Destination "thirdparty/ffmpeg.exe" -Force
+          Copy-Item $fp.FullName -Destination "thirdparty/ffprobe.exe" -Force
+
       - name: Build Windows executables with PyInstaller
         shell: pwsh
         run: |
@@ -34,15 +64,27 @@ jobs:
           Copy-Item -Recurse dist/srt-mpv-player dist-bundle/
           Copy-Item -Recurse dist/srt-mpv-compare dist-bundle/
           Copy-Item -Recurse dist/srt-mpv-live3d dist-bundle/
+
+          # Place one shared copy of libmpv-2.dll, ffmpeg.exe, and ffprobe.exe at bundle root
+          # (all three executables prepend both exe_dir and exe_dir.parent to PATH on win32)
+          Copy-Item thirdparty/libmpv-2.dll dist-bundle/
+          Copy-Item thirdparty/ffmpeg.exe dist-bundle/
+          Copy-Item thirdparty/ffprobe.exe dist-bundle/
+          Copy-Item LICENSE dist-bundle/
+          Copy-Item THIRD-PARTY-NOTICES.txt dist-bundle/
+
           @"
-          SRT MPV Player — Windows x64 Bundle
-          ===================================
-          Prerequisites:
-          1. Place libmpv-2.dll (from shinchiro/mpv-winbuild-cmake) next to srt-mpv-player.exe,
-             srt-mpv-compare.exe, and srt-mpv-live3d.exe (or on your system PATH).
-          2. Optional: install ffmpeg on PATH for Whisper transcription, subtitle remuxing,
-             hover thumbnails, and 3D Full-SBS HEVC video export.
-          3. DirectML GPU acceleration is bundled for NVIDIA, AMD, and Intel GPUs in srt-mpv-live3d.exe.
+          SRT MPV Player — Windows x64 All-in-One Bundle (GPLv3)
+          ======================================================
+          Everything needed to play videos, compare videos, and run Live 3D is included:
+          - srt-mpv-player/srt-mpv-player.exe   (main player)
+          - srt-mpv-compare/srt-mpv-compare.exe (multi-video comparison)
+          - srt-mpv-live3d/srt-mpv-live3d.exe   (live 2D-to-3D + HEVC export, DirectML GPU)
+          - libmpv-2.dll, ffmpeg.exe, ffprobe.exe (shared at bundle root)
+
+          License: GNU GPLv3 (see LICENSE and THIRD-PARTY-NOTICES.txt).
+          This repository was relicensed from MIT to GPLv3 to simplify bundling
+          libmpv and FFmpeg (with libx264/libx265).
           "@ | Set-Content -Encoding UTF8 dist-bundle/README-WINDOWS.txt
 
           Compress-Archive -Path dist-bundle/* -DestinationPath srt-mpv-player-windows-x64.zip -Force

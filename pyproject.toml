@@ -7,7 +7,7 @@ name = "srt-mpv-player"
 version = "0.2.0"
 description = "Wayland/Windows libmpv media player with synced SRT subtitles, 3D SBS dual-eye HUD, multi-video comparison, and live 2D-to-3D preview/export."
 requires-python = ">=3.11"
-license = { text = "MIT" }
+license = { text = "GPL-3.0-or-later" }
 dependencies = [
     "PyQt6>=6.5",
     "python-mpv>=1.0",

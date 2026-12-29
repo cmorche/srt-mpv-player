@@ -32,8 +32,8 @@ if os.environ.get("WAYLAND_DISPLAY") and not os.environ.get("QT_QPA_PLATFORM"):
     os.environ["QT_QPA_PLATFORM"] = "wayland"
 
 if sys.platform == "win32":
-    _here = str(Path(__file__).resolve().parent)
-    os.environ["PATH"] = _here + os.pathsep + os.environ.get("PATH", "")
+    _base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+    os.environ["PATH"] = os.pathsep.join([str(_base), str(_base.parent), os.environ.get("PATH", "")])
 
 _SUBPROC_FLAGS = subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
@@ -6353,8 +6353,14 @@ class SrtMpvPlayer(QMainWindow):
             self._show_hud("No video file loaded")
             return False
         target = str(self.current_media.resolve())
-        live3d_bin = shutil.which("srt-mpv-live3d") or shutil.which("srt-mpv-live3d.exe")
-        sibling = Path(__file__).resolve().parent / "srt_mpv_live3d.py"
+        base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+        frozen_sibling = base.parent / "srt-mpv-live3d" / "srt-mpv-live3d.exe"
+        live3d_bin = (
+            str(frozen_sibling)
+            if frozen_sibling.is_file()
+            else (shutil.which("srt-mpv-live3d") or shutil.which("srt-mpv-live3d.exe"))
+        )
+        sibling = base / "srt_mpv_live3d.py"
         if live3d_bin:
             cmd = [live3d_bin, "--hwdec", self.hwdec_pref, target]
         elif sibling.is_file():
@@ -6376,8 +6382,14 @@ class SrtMpvPlayer(QMainWindow):
 
     def _launch_compare_subprocess(self, videos: list[Path]) -> bool:
         pair = [str(p.resolve()) for p in videos[:2]]
-        compare_bin = shutil.which("srt-mpv-compare") or shutil.which("srt-mpv-compare.exe")
-        sibling = Path(__file__).resolve().parent / "srt_mpv_compare.py"
+        base = Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else Path(__file__).resolve().parent
+        frozen_sibling = base.parent / "srt-mpv-compare" / "srt-mpv-compare.exe"
+        compare_bin = (
+            str(frozen_sibling)
+            if frozen_sibling.is_file()
+            else (shutil.which("srt-mpv-compare") or shutil.which("srt-mpv-compare.exe"))
+        )
+        sibling = base / "srt_mpv_compare.py"
         if compare_bin:
             cmd = [compare_bin, "--hwdec", self.hwdec_pref, *pair]
         elif sibling.is_file():
