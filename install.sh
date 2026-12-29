@@ -91,6 +91,24 @@ MimeType=audio/mpeg;audio/flac;audio/x-flac;audio/ogg;audio/x-vorbis+ogg;audio/o
 StartupWMClass=srt-mpv-player
 DESKTOP
 
+LIVE3D_DESKTOP_DEST="${APP_DIR}/srt-mpv-live3d.desktop"
+LIVE3D_BIN_DEST="${BIN_DIR}/srt-mpv-live3d"
+if [[ -f "${LIVE3D_BIN_DEST}" ]]; then
+    echo "==> Writing Live 3D desktop entry to ${LIVE3D_DESKTOP_DEST}"
+    cat <<DESKTOP > "${LIVE3D_DESKTOP_DEST}"
+[Desktop Entry]
+Type=Application
+Name=SRT MPV Live 3D
+Comment=Live 2D-to-3D Full-SBS preview and HEVC exporter (Depth-Anything-V2 + GLSL)
+Exec=${LIVE3D_BIN_DEST} %f
+Icon=srt-mpv-player
+Terminal=false
+Categories=AudioVideo;Video;Player;Qt;
+MimeType=video/mp4;video/x-matroska;video/webm;video/quicktime;video/x-msvideo;video/mpeg;video/mp2t;video/x-flv;video/x-ms-wmv;
+StartupWMClass=srt-mpv-player
+DESKTOP
+fi
+
 echo "==> Refreshing desktop and icon caches"
 command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "${HOME}/.local/share/icons/hicolor" >/dev/null 2>&1 || true
 command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${APP_DIR}" >/dev/null 2>&1 || true

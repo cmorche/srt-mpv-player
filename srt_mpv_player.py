@@ -1423,6 +1423,7 @@ class MpvRenderView(QOpenGLWidget):
     sbs_seek_requested = pyqtSignal(int)
     recent_file_selected = pyqtSignal(str)
     clear_recent_requested = pyqtSignal()
+    live3d_requested = pyqtSignal()
 
     def __init__(self, player: mpv.MPV, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1968,6 +1969,8 @@ class MpvRenderView(QOpenGLWidget):
         reveal_key = win._hotkey_label("reveal_file") if hasattr(win, "_hotkey_label") else "L"
         act_reveal = file_menu.addAction(f"Open File Location ({reveal_key})")
         act_reveal.setEnabled(getattr(win, "current_media", None) is not None)
+        act_live3d = file_menu.addAction("Open in Live 3D (2D→3D)")
+        act_live3d.setEnabled(self.has_video() and getattr(win, "current_media", None) is not None)
         recent_actions: dict = {}
         act_clear_recent = None
         recent_limit = int(getattr(win, "_recent_files_limit", 10))
@@ -2135,6 +2138,8 @@ class MpvRenderView(QOpenGLWidget):
             self.open_requested.emit()
         elif chosen is act_reveal:
             self.reveal_file_requested.emit()
+        elif chosen is act_live3d:
+            self.live3d_requested.emit()
         elif chosen in recent_actions:
             self.recent_file_selected.emit(recent_actions[chosen])
         elif act_clear_recent is not None and chosen is act_clear_recent:
@@ -3968,6 +3973,7 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.sbs_seek_requested.connect(self.seek_to)
         self.render_view.recent_file_selected.connect(lambda p: self.load_media(Path(p)))
         self.render_view.clear_recent_requested.connect(self._clear_recent_files)
+        self.render_view.live3d_requested.connect(self._launch_live3d_subprocess)
 
         self._screenshot_raw_ready.connect(self._burn_and_save_screenshot)
         self._screenshot_done.connect(self._on_screenshot_done)
@@ -6341,6 +6347,32 @@ class SrtMpvPlayer(QMainWindow):
             if path.is_file() and path.suffix.lower() in VIDEO_EXTS:
                 videos.append(path)
         return videos
+
+    def _launch_live3d_subprocess(self) -> bool:
+        if self.current_media is None or not self.current_media.is_file():
+            self._show_hud("No video file loaded")
+            return False
+        target = str(self.current_media.resolve())
+        live3d_bin = shutil.which("srt-mpv-live3d") or shutil.which("srt-mpv-live3d.exe")
+        sibling = Path(__file__).resolve().parent / "srt_mpv_live3d.py"
+        if live3d_bin:
+            cmd = [live3d_bin, "--hwdec", self.hwdec_pref, target]
+        elif sibling.is_file():
+            cmd = [sys.executable, str(sibling), "--hwdec", self.hwdec_pref, target]
+        else:
+            self._show_hud("srt-mpv-live3d not found")
+            return False
+        try:
+            if sys.platform == "win32":
+                flags = subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.DETACHED_PROCESS
+                subprocess.Popen(cmd, creationflags=flags)
+            else:
+                subprocess.Popen(cmd, start_new_session=True)
+            self._show_hud("Opened in Live 3D")
+            return True
+        except OSError as exc:
+            self._show_hud(f"Live 3D launch failed: {exc}")
+            return False
 
     def _launch_compare_subprocess(self, videos: list[Path]) -> bool:
         pair = [str(p.resolve()) for p in videos[:2]]
