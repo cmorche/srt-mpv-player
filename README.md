@@ -4,6 +4,26 @@ Wayland-native PyQt6 + `libmpv` audio/video player with live GPU-accelerated Whi
 
 ---
 
+## Screenshots
+
+*Sample frames rendered using [Big Buck Bunny](https://peach.blender.org/) (© Blender Foundation, CC BY 3.0).*
+
+| Playback & Live Stats Overlay (`I`) | Live Transcript Sidebar (`T`) |
+| :---: | :---: |
+| ![SRT MPV Player main playback view with stats overlay](docs/screenshots/player_main.png) | ![SRT MPV Player with live Whisper transcript sidebar](docs/screenshots/player_transcript.png) |
+
+| GPU Video Shaders Menu (`View ▸ Video Shaders`) | Settings Dialog (`Ctrl+,`) |
+| :---: | :---: |
+| ![Video Shaders context menu](docs/screenshots/shaders_menu.png) | ![Tabbed Settings dialog](docs/screenshots/settings_dialog.png) |
+
+### Shader Comparison (Real `mpv --vo=gpu` Output)
+
+Left: 360p compressed Big Buck Bunny scaled with plain bilinear. Right: the same 360p frame processed live with `FSRCNNX x2` + `KrigBilateral` + `Adaptive Sharpen (CAS)` + `Fine Sharpen` + `Deband` + `Vibrant Color`. *(See the [16bit.io project page](https://16bit.io/srt-mpv-player) for an interactive before/after slider.)*
+
+![Before and after shader comparison](docs/screenshots/shader_compare.png)
+
+---
+
 ## Features
 
 - **Hardware-accelerated playback:** `libmpv` inside an OpenGL 3.3 Core Profile `QOpenGLWidget` (`auto-copy` / `vaapi-copy` by default) with a separate transparent `SubtitleOverlay` so `QPainter` never clobbers the GL framebuffer.
