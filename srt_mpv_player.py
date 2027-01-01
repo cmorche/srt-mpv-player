@@ -46,6 +46,7 @@ if _SCRIPT_DIR not in sys.path:
 
 from srt_mpv.platform_utils import ResourceMonitor, TranscriptionLock, infer_gpu_vendor
 from srt_mpv.sbs_hud import SBS_MODES, SBS_NAME_RE, SbsCanvasHud, detect_sbs_video
+from srt_mpv.shaders import SHADER_PRESET_MAP, SHADER_PRESETS, apply_shaders_to_mpv
 from srt_mpv.subtitles import (
     Cue,
     _to_ms,
@@ -1500,6 +1501,8 @@ class MpvRenderView(QOpenGLWidget):
     recent_file_selected = pyqtSignal(str)
     clear_recent_requested = pyqtSignal()
     live3d_requested = pyqtSignal()
+    shader_toggled = pyqtSignal(str)
+    shaders_clear_requested = pyqtSignal()
 
     def __init__(self, player: mpv.MPV, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2086,6 +2089,23 @@ class MpvRenderView(QOpenGLWidget):
         act_wave = view_menu.addAction("Audio Waveform Background")
         act_wave.setCheckable(True)
         act_wave.setChecked(bool(getattr(win, "_show_waveform", True)))
+        view_menu.addSeparator()
+        active_shaders = set(getattr(win, "_active_shaders", set()))
+        shader_menu_title = (
+            f"Video Shaders ({len(active_shaders)} active)" if active_shaders else "Video Shaders"
+        )
+        shaders_menu = view_menu.addMenu(shader_menu_title)
+        shaders_menu.setEnabled(self.has_video())
+        shader_actions: dict = {}
+        for preset in SHADER_PRESETS:
+            act_sh = shaders_menu.addAction(preset.label)
+            act_sh.setCheckable(True)
+            act_sh.setChecked(preset.id in active_shaders)
+            act_sh.setToolTip(preset.description)
+            shader_actions[act_sh] = preset.id
+        shaders_menu.addSeparator()
+        act_clear_shaders = shaders_menu.addAction("Clear All Shaders")
+        act_clear_shaders.setEnabled(bool(active_shaders))
 
         # Playback submenu
         playback_menu = menu.addMenu("Playback")
@@ -2257,6 +2277,10 @@ class MpvRenderView(QOpenGLWidget):
             self.keep_on_top_toggle_requested.emit()
         elif chosen is act_wave:
             self.waveform_toggle_requested.emit()
+        elif chosen in shader_actions:
+            self.shader_toggled.emit(shader_actions[chosen])
+        elif chosen is act_clear_shaders:
+            self.shaders_clear_requested.emit()
         elif chosen is act_burn:
             self.burn_subs_toggle_requested.emit()
         elif chosen is act_clip:
@@ -3617,6 +3641,12 @@ class SrtMpvPlayer(QMainWindow):
         self._burn_subs_screenshot: bool = self.settings.value("burn_subs_screenshot", True, type=bool)
         self._copy_screenshot_clipboard: bool = self.settings.value("copy_screenshot_clipboard", True, type=bool)
         self._show_waveform: bool = self.settings.value("show_waveform", True, type=bool)
+        raw_shaders = self.settings.value("active_shaders", [])
+        if isinstance(raw_shaders, str):
+            raw_shaders = [s for s in raw_shaders.split(",") if s]
+        self._active_shaders: set[str] = {
+            str(s) for s in (raw_shaders or []) if str(s) in SHADER_PRESET_MAP
+        }
         self._keep_above_active: bool = False
         self._embedded_sub_active: bool = False
         self._closing: bool = False
@@ -3651,6 +3681,8 @@ class SrtMpvPlayer(QMainWindow):
             speed=self._playback_rate,
             log_handler=_mpv_log,
         )
+        if self._active_shaders:
+            apply_shaders_to_mpv(self.mpv, self._active_shaders)
         self._bind_mpv_observers()
 
         self._build_ui()
@@ -4051,6 +4083,8 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.speed_step_requested.connect(self._step_playback_rate)
         self.render_view.speed_set_requested.connect(self.set_playback_rate)
         self.render_view.zoom_set_requested.connect(self.set_video_zoom)
+        self.render_view.shader_toggled.connect(self.toggle_shader)
+        self.render_view.shaders_clear_requested.connect(self.clear_shaders)
         self.render_view.play_pause_requested.connect(self.toggle_play)
         self.render_view.subtitles_toggle_requested.connect(self.toggle_subtitles)
         self.render_view.font_step_requested.connect(self._adjust_font_size)
@@ -4266,6 +4300,7 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("auto_transcribe", self._auto_transcribe)
         self.settings.setValue("keep_on_top_playing", self._keep_on_top_playing)
         self.settings.setValue("show_waveform", self._show_waveform)
+        self.settings.setValue("active_shaders", sorted(self._active_shaders))
         self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
         self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
         self.settings.setValue("strip_png_metadata", self._strip_png_metadata)
@@ -5567,6 +5602,30 @@ class SrtMpvPlayer(QMainWindow):
         ):
             self._start_waveform(self.current_media)
         self._show_hud("Audio Waveform: ON" if self._show_waveform else "Audio Waveform: OFF")
+
+    def toggle_shader(self, shader_id: str) -> None:
+        preset = SHADER_PRESET_MAP.get(shader_id)
+        if preset is None:
+            return
+        if shader_id in self._active_shaders:
+            self._active_shaders.remove(shader_id)
+            state_str = "OFF"
+        else:
+            self._active_shaders.add(shader_id)
+            state_str = "ON"
+        self.settings.setValue("active_shaders", sorted(self._active_shaders))
+        apply_shaders_to_mpv(self.mpv, self._active_shaders)
+        self.render_view.update()
+        self._show_hud(f"Shader: {preset.label} {state_str}")
+
+    def clear_shaders(self) -> None:
+        if not self._active_shaders:
+            return
+        self._active_shaders.clear()
+        self.settings.setValue("active_shaders", [])
+        apply_shaders_to_mpv(self.mpv, self._active_shaders)
+        self.render_view.update()
+        self._show_hud("Shaders: Cleared")
 
     def _update_keep_above(self) -> None:
         want = self._keep_on_top_playing and self.is_actively_playing() and not self.isFullScreen()
