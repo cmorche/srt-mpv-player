@@ -216,6 +216,31 @@ def _release_os_memory() -> None:
             pass
 
 
+_REMOVABLE_PREFIXES: tuple[str, ...] = ("/run/media/", "/media/", "/mnt/")
+_IO_ERROR_SUBSTRINGS: tuple[str, ...] = (
+    "input/output error",
+    "no such device",
+    "no such file or directory",
+    "error reading",
+    "stream ended unexpectedly",
+    "reading failed",
+    "i/o error",
+    "host is down",
+    "stale file handle",
+)
+
+
+def _is_removable_path(path: Path | None) -> bool:
+    if path is None or sys.platform == "win32":
+        return False
+    return str(path).startswith(_REMOVABLE_PREFIXES)
+
+
+def _is_io_read_error(msg: str) -> bool:
+    low = msg.lower()
+    return any(tok in low for tok in _IO_ERROR_SUBSTRINGS)
+
+
 def _create_slim_mpv(**base_kwargs) -> mpv.MPV:
     """Create a low-memory libmpv instance with unused Lua scripts disabled and bounded buffers."""
     slim_core = {
@@ -4141,6 +4166,27 @@ class SrtMpvPlayer(QMainWindow):
         self._hibernate_timer.setInterval(30_000)
         self._hibernate_timer.timeout.connect(self._hibernate_idle)
 
+        self._removable_watch_timer = QTimer(self)
+        self._removable_watch_timer.setInterval(3_000)
+        self._removable_watch_timer.timeout.connect(self._check_removable_media)
+
+        self._sleep_signal_connected: bool = False
+        if HAS_QT_DBUS and sys.platform.startswith("linux"):
+            try:
+                sys_bus = QDBusConnection.systemBus()
+                if sys_bus.isConnected():
+                    self._sleep_signal_connected = bool(
+                        sys_bus.connect(
+                            "org.freedesktop.login1",
+                            "/org/freedesktop/login1",
+                            "org.freedesktop.login1.Manager",
+                            "PrepareForSleep",
+                            self._on_prepare_for_sleep,
+                        )
+                    )
+            except Exception:
+                self._sleep_signal_connected = False
+
         self._reembed_debounce_timer = QTimer(self)
         self._reembed_debounce_timer.setSingleShot(True)
         self._reembed_debounce_timer.setInterval(2000)
@@ -5251,6 +5297,13 @@ class SrtMpvPlayer(QMainWindow):
     def _on_mpv_error(self, msg: str) -> None:
         sys.stderr.write(f"{msg}\n")
         self._set_status_detail(msg)
+        if (
+            self.current_media is not None
+            and not self._hibernated
+            and _is_io_read_error(msg)
+            and (_is_removable_path(self.current_media) or not self.current_media.exists())
+        ):
+            self._hibernate_idle(force=True, reason="I/O error / drive disconnected")
 
     def _stop_waveform_worker(self) -> None:
         if self._wave_worker is None:
@@ -5473,17 +5526,39 @@ class SrtMpvPlayer(QMainWindow):
         else:
             self._hibernate_timer.stop()
 
-    def _hibernate_idle(self) -> None:
-        if (
-            self._closing
-            or self._hibernated
-            or self.current_media is None
-            or self.is_actively_playing()
+    def _check_removable_media(self) -> None:
+        if self._closing or self._hibernated or self.current_media is None:
+            self._removable_watch_timer.stop()
+            return
+        if not _is_removable_path(self.current_media):
+            self._removable_watch_timer.stop()
+            return
+        try:
+            exists = self.current_media.exists()
+        except OSError:
+            exists = False
+        if not exists:
+            self._hibernate_idle(force=True, reason="drive disconnected")
+
+    @pyqtSlot(bool)
+    def _on_prepare_for_sleep(self, going_to_sleep: bool) -> None:
+        if not going_to_sleep or self._closing or self._hibernated or self.current_media is None:
+            return
+        if not self.is_actively_playing() or _is_removable_path(self.current_media):
+            self._hibernate_idle(force=True, reason="system sleep")
+
+    def _hibernate_idle(self, *, force: bool = False, reason: str = "") -> None:
+        if self._closing or self._hibernated or self.current_media is None:
+            return
+        if not force and (
+            self.is_actively_playing()
             or (self.isActiveWindow() and not self.isMinimized())
             or self._worker is not None
             or self._wave_worker is not None
         ):
             return
+        self._hibernate_timer.stop()
+        self._removable_watch_timer.stop()
         self._hibernated_pos_ms = self.current_pos_ms(exact=True)
         if self.render_view.has_video() and self.render_view.is_gl_ready():
             try:
@@ -5501,14 +5576,26 @@ class SrtMpvPlayer(QMainWindow):
                 pass
         self._thumb_cache.clear()
         self._hibernated = True
+        self._paused = True
         try:
             self.mpv.command("stop")
         except Exception:
             pass
+        if reason:
+            self._set_status_detail(f"Hibernated ({reason}) — FD released")
+            self._show_hud(f"Hibernated: {reason}")
         _release_os_memory()
 
     def _wake_from_hibernate(self, play: bool = False, seek_ms: int | None = None) -> bool:
         if not self._hibernated or self.current_media is None:
+            return False
+        try:
+            exists = self.current_media.exists()
+        except OSError:
+            exists = False
+        if not exists:
+            self._show_hud("Media unavailable (drive disconnected?)")
+            self._set_status_detail("Media unavailable — reconnect drive to resume")
             return False
         target_ms = seek_ms if seek_ms is not None else self._hibernated_pos_ms
         if self._duration_ms > 0:
@@ -5530,6 +5617,8 @@ class SrtMpvPlayer(QMainWindow):
             self._waking_from_hibernate = False
             self.render_view.set_hibernated_frame(None)
             return False
+        if _is_removable_path(self.current_media):
+            self._removable_watch_timer.start()
         self._paused = not play
         self._eof = False
         self._refresh_playback_ui()
@@ -7191,6 +7280,10 @@ class SrtMpvPlayer(QMainWindow):
             QTimer.singleShot(200, lambda ms=resume_ms: self._show_hud(f"Resumed at {fmt_time(ms)}"))
         self.mpv.pause = False
         self.mpv.speed = 1.0
+        if _is_removable_path(self.current_media):
+            self._removable_watch_timer.start()
+        else:
+            self._removable_watch_timer.stop()
         self._refresh_playback_ui()
         self._emit_mpris({"Rate": 1.0})
 
@@ -7580,6 +7673,7 @@ class SrtMpvPlayer(QMainWindow):
             self._lock_poll_timer,
             self._thumb_debounce_timer,
             self._hibernate_timer,
+            self._removable_watch_timer,
             self._reembed_debounce_timer,
             self._drag_seek_timer,
             self._aspect_resize_timer,
@@ -7607,6 +7701,18 @@ class SrtMpvPlayer(QMainWindow):
             self.settings.setValue("splitter_sizes", self.splitter.sizes())
 
         self._set_keep_above(False)
+        if getattr(self, "_sleep_signal_connected", False) and HAS_QT_DBUS:
+            try:
+                QDBusConnection.systemBus().disconnect(
+                    "org.freedesktop.login1",
+                    "/org/freedesktop/login1",
+                    "org.freedesktop.login1.Manager",
+                    "PrepareForSleep",
+                    self._on_prepare_for_sleep,
+                )
+            except Exception:
+                pass
+            self._sleep_signal_connected = False
         if self._mpris:
             self._mpris.close()
         self._stop_worker()
