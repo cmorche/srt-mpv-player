@@ -4965,8 +4965,14 @@ class SrtMpvPlayer(QMainWindow):
             and self._worker is None
             and self._wave_worker is None
         ):
-            if not self._hibernate_timer.isActive():
-                self._hibernate_timer.start()
+            open_players = sum(
+                1 for w in QApplication.topLevelWidgets() if isinstance(w, SrtMpvPlayer) and not w._closing
+            )
+            delay_ms = 10_000 if open_players >= 4 else 30_000
+            if open_players >= 4 and self._thumb_cache:
+                self._thumb_cache.clear()
+            if not self._hibernate_timer.isActive() or self._hibernate_timer.interval() != delay_ms:
+                self._hibernate_timer.start(delay_ms)
         else:
             self._hibernate_timer.stop()
 
@@ -6746,8 +6752,12 @@ def forward_to_existing_instance(file_path: Path | None) -> bool:
 
 
 def _ipc_server_name() -> str:
-    if hasattr(os, "getuid"):
-        return f"srt-mpv-player-{os.getuid()}"
+    if sys.platform != "win32":
+        xdg_rt = os.environ.get("XDG_RUNTIME_DIR")
+        if xdg_rt and os.path.isdir(xdg_rt):
+            return str(Path(xdg_rt) / "srt-mpv-player.sock")
+        if hasattr(os, "getuid"):
+            return f"srt-mpv-player-{os.getuid()}"
     user = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.environ.get("USERNAME", "user"))
     return f"srt-mpv-player-{user}"
 
