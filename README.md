@@ -18,7 +18,7 @@ Wayland-native PyQt6 + `libmpv` audio/video player with live GPU-accelerated Whi
 
 ### Shader Comparison (Real `mpv --vo=gpu` Output)
 
-Left: 360p compressed Big Buck Bunny scaled with plain bilinear. Right: the same 360p frame processed live with `FSRCNNX x2` + `KrigBilateral` + `Adaptive Sharpen (CAS)` + `Fine Sharpen` + `Deband` + `Vibrant Color`. *(See the [16bit.io project page](https://16bit.io/srt-mpv-player) for an interactive before/after slider.)*
+Left: 480p (`CRF 28`) Big Buck Bunny scaled with plain bilinear. Right: the same 480p frame processed live with `FSRCNNX x2` + `KrigBilateral` + `EWA LanczosSharp` + `Deband` (no extra sharpeners or color boost, for an honest detail-recovery comparison). *(See the [16bit.io project page](https://16bit.io/srt-mpv-player) for an interactive before/after slider.)*
 
 ![Before and after shader comparison](docs/screenshots/shader_compare.png)
 
