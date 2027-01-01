@@ -45,6 +45,15 @@ _SCRIPT_DIR = str(Path(__file__).resolve().parent)
 if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
+from srt_mpv.hdr import (
+    HDR_MODES,
+    HDR_SCREENSHOT_MODES,
+    TARGET_PEAK_PRESETS,
+    TONE_MAPPING_CURVES,
+    apply_hdr_to_mpv,
+    detect_hdr_format,
+    is_hdr_badge,
+)
 from srt_mpv.platform_utils import ResourceMonitor, TranscriptionLock, infer_gpu_vendor
 from srt_mpv.sbs_hud import SBS_MODES, SBS_NAME_RE, SbsCanvasHud, detect_sbs_video
 from srt_mpv.shaders import (
@@ -406,6 +415,11 @@ PNG_SAFE_CHUNKS = {
     b"sRGB",
     b"iCCP",
     b"pHYs",
+    b"cICP",
+    b"mDCv",
+    b"mDCV",
+    b"cLLi",
+    b"cLLI",
 }
 
 
@@ -1613,6 +1627,10 @@ class MpvRenderView(QOpenGLWidget):
     loop_file_toggle_requested = pyqtSignal()
     jump_to_time_requested = pyqtSignal()
     stats_toggle_requested = pyqtSignal()
+    hdr_mode_selected = pyqtSignal(str)
+    hdr_tonemap_selected = pyqtSignal(str)
+    hdr_peak_selected = pyqtSignal(object)
+    hdr_screenshot_mode_selected = pyqtSignal(str)
 
     def __init__(self, player: mpv.MPV, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -2306,6 +2324,34 @@ class MpvRenderView(QOpenGLWidget):
         act_clear_shaders = shaders_menu.addAction("Clear All Shaders")
         act_clear_shaders.setEnabled(total_active_shaders > 0)
 
+        hdr_badge = str(getattr(win, "_hdr_badge", ""))
+        hdr_title = f"HDR & Tone Mapping ({hdr_badge})" if hdr_badge else "HDR & Tone Mapping"
+        hdr_menu = view_menu.addMenu(hdr_title)
+        hdr_menu.setEnabled(self.has_video())
+        cur_hdr_mode = str(getattr(win, "_hdr_mode", "auto"))
+        hdr_mode_actions: dict = {}
+        for h_code, h_label in HDR_MODES:
+            act_hm = hdr_menu.addAction(h_label)
+            act_hm.setCheckable(True)
+            act_hm.setChecked(cur_hdr_mode == h_code)
+            hdr_mode_actions[act_hm] = h_code
+        tm_menu = hdr_menu.addMenu("Tone-Mapping Curve")
+        cur_tm = str(getattr(win, "_hdr_tone_mapping", "bt.2390"))
+        hdr_tm_actions: dict = {}
+        for tm_code, tm_label in TONE_MAPPING_CURVES:
+            act_tm = tm_menu.addAction(tm_label)
+            act_tm.setCheckable(True)
+            act_tm.setChecked(cur_tm == tm_code)
+            hdr_tm_actions[act_tm] = tm_code
+        peak_menu = hdr_menu.addMenu("Target Peak Brightness")
+        cur_peak = getattr(win, "_hdr_target_peak", "auto")
+        hdr_peak_actions: dict = {}
+        for pk_val, pk_label in TARGET_PEAK_PRESETS:
+            act_pk = peak_menu.addAction(pk_label)
+            act_pk.setCheckable(True)
+            act_pk.setChecked(str(cur_peak) == str(pk_val))
+            hdr_peak_actions[act_pk] = pk_val
+
         # Playback submenu
         playback_menu = menu.addMenu("Playback")
         prev_f_key = win._hotkey_label("prev_file") if hasattr(win, "_hotkey_label") else "PgUp"
@@ -2455,6 +2501,14 @@ class MpvRenderView(QOpenGLWidget):
         act_clip = shot_menu.addAction("Copy Screenshots to Clipboard")
         act_clip.setCheckable(True)
         act_clip.setChecked(bool(getattr(win, "_copy_screenshot_clipboard", True)))
+        hdr_shot_menu = shot_menu.addMenu("HDR Screenshots")
+        cur_hdr_shot = str(getattr(win, "_hdr_screenshot_mode", "tone_mapped"))
+        hdr_shot_actions: dict = {}
+        for hs_code, hs_label in HDR_SCREENSHOT_MODES:
+            act_hs = hdr_shot_menu.addAction(hs_label)
+            act_hs.setCheckable(True)
+            act_hs.setChecked(cur_hdr_shot == hs_code)
+            hdr_shot_actions[act_hs] = hs_code
 
         menu.addSeparator()
         cfg_key = win._hotkey_label("open_settings") if hasattr(win, "_hotkey_label") else "Ctrl+,"
@@ -2537,6 +2591,14 @@ class MpvRenderView(QOpenGLWidget):
             self.custom_shader_import_requested.emit()
         elif chosen is act_clear_shaders:
             self.shaders_clear_requested.emit()
+        elif chosen in hdr_mode_actions:
+            self.hdr_mode_selected.emit(hdr_mode_actions[chosen])
+        elif chosen in hdr_tm_actions:
+            self.hdr_tonemap_selected.emit(hdr_tm_actions[chosen])
+        elif chosen in hdr_peak_actions:
+            self.hdr_peak_selected.emit(hdr_peak_actions[chosen])
+        elif chosen in hdr_shot_actions:
+            self.hdr_screenshot_mode_selected.emit(hdr_shot_actions[chosen])
         elif chosen is act_burn:
             self.burn_subs_toggle_requested.emit()
         elif chosen is act_clip:
@@ -3933,6 +3995,11 @@ class SrtMpvPlayer(QMainWindow):
         self._active_custom_shaders: set[str] = {
             str(s) for s in (raw_active_custom or []) if str(s) in self._custom_shaders
         }
+        self._hdr_mode: str = str(self.settings.value("hdr_mode", "auto"))
+        self._hdr_tone_mapping: str = str(self.settings.value("hdr_tone_mapping", "bt.2390"))
+        self._hdr_target_peak: str = str(self.settings.value("hdr_target_peak", "auto"))
+        self._hdr_screenshot_mode: str = str(self.settings.value("hdr_screenshot_mode", "tone_mapped"))
+        self._hdr_badge: str = ""
         self._keep_above_active: bool = False
         self._embedded_sub_active: bool = False
         self._closing: bool = False
@@ -3969,6 +4036,12 @@ class SrtMpvPlayer(QMainWindow):
         )
         if self._active_shaders or self._active_custom_shaders:
             apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
+        apply_hdr_to_mpv(
+            self.mpv,
+            self._hdr_mode,
+            self._hdr_tone_mapping,
+            self._hdr_target_peak,
+        )
         self._bind_mpv_observers()
 
         self._build_ui()
@@ -4433,6 +4506,10 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.loop_file_toggle_requested.connect(self.toggle_loop_file)
         self.render_view.jump_to_time_requested.connect(self.open_jump_to_time_dialog)
         self.render_view.stats_toggle_requested.connect(self.toggle_stats_overlay)
+        self.render_view.hdr_mode_selected.connect(self.set_hdr_mode)
+        self.render_view.hdr_tonemap_selected.connect(self.set_hdr_tone_mapping)
+        self.render_view.hdr_peak_selected.connect(self.set_hdr_target_peak)
+        self.render_view.hdr_screenshot_mode_selected.connect(self.set_hdr_screenshot_mode)
         self.render_view.play_pause_requested.connect(self.toggle_play)
         self.render_view.subtitles_toggle_requested.connect(self.toggle_subtitles)
         self.render_view.font_step_requested.connect(self._adjust_font_size)
@@ -4662,6 +4739,10 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("active_shaders", sorted(self._active_shaders))
         self.settings.setValue("custom_shaders", self._custom_shaders)
         self.settings.setValue("active_custom_shaders", sorted(self._active_custom_shaders))
+        self.settings.setValue("hdr_mode", self._hdr_mode)
+        self.settings.setValue("hdr_tone_mapping", self._hdr_tone_mapping)
+        self.settings.setValue("hdr_target_peak", str(self._hdr_target_peak))
+        self.settings.setValue("hdr_screenshot_mode", self._hdr_screenshot_mode)
         self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
         self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
         self.settings.setValue("strip_png_metadata", self._strip_png_metadata)
@@ -5067,6 +5148,8 @@ class SrtMpvPlayer(QMainWindow):
         if self._media_spec:
             tags.append(self._media_spec)
         if self.render_view.has_video():
+            if self._hdr_badge:
+                tags.append(self._hdr_badge)
             tags.append(f"hwdec: {self._hwdec_active}" if self._hwdec_active else "hwdec: sw")
         if self._backend_label:
             b_tag = f"{self._backend_label} • {self._util_label}" if self._util_label else self._backend_label
@@ -5136,7 +5219,15 @@ class SrtMpvPlayer(QMainWindow):
 
         self._refresh_media_spec()
         self._refresh_chapters()
+        self._hdr_badge = detect_hdr_format(self.mpv) if has_vid else ""
         if has_vid:
+            apply_hdr_to_mpv(
+                self.mpv,
+                self._hdr_mode,
+                self._hdr_tone_mapping,
+                self._hdr_target_peak,
+                hdr_badge=self._hdr_badge,
+            )
             self._clear_waveform()
             self._poll_hwdec()
             self._update_sbs_state()
@@ -6023,6 +6114,8 @@ class SrtMpvPlayer(QMainWindow):
                     lines.append("Audio: " + "  ".join(a_parts))
             except Exception:
                 pass
+        if self._hdr_badge:
+            lines.append(f"HDR: {self._hdr_badge}  |  mode: {self._hdr_mode}  |  tm: {self._hdr_tone_mapping}  |  peak: {self._hdr_target_peak}")
         shader_cnt = len(self._active_shaders) + len(self._active_custom_shaders)
         if shader_cnt:
             lines.append(f"Shaders: {shader_cnt} active")
@@ -6250,6 +6343,10 @@ class SrtMpvPlayer(QMainWindow):
             self._active_custom_shaders.add(shader_path)
             state_str = "ON"
         self.settings.setValue("active_custom_shaders", sorted(self._active_custom_shaders))
+        self.settings.setValue("hdr_mode", self._hdr_mode)
+        self.settings.setValue("hdr_tone_mapping", self._hdr_tone_mapping)
+        self.settings.setValue("hdr_target_peak", str(self._hdr_target_peak))
+        self.settings.setValue("hdr_screenshot_mode", self._hdr_screenshot_mode)
         apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
         self.render_view.update()
         self._show_hud(f"Shader: {Path(shader_path).name} {state_str}")
@@ -6276,9 +6373,62 @@ class SrtMpvPlayer(QMainWindow):
             return
         self.settings.setValue("custom_shaders", self._custom_shaders)
         self.settings.setValue("active_custom_shaders", sorted(self._active_custom_shaders))
+        self.settings.setValue("hdr_mode", self._hdr_mode)
+        self.settings.setValue("hdr_tone_mapping", self._hdr_tone_mapping)
+        self.settings.setValue("hdr_target_peak", str(self._hdr_target_peak))
+        self.settings.setValue("hdr_screenshot_mode", self._hdr_screenshot_mode)
         apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
         self.render_view.update()
         self._show_hud(f"Shader imported: {', '.join(added)}")
+
+    def set_hdr_mode(self, mode: str) -> None:
+        self._hdr_mode = mode if mode in ("auto", "passthrough", "sdr") else "auto"
+        self.settings.setValue("hdr_mode", self._hdr_mode)
+        apply_hdr_to_mpv(
+            self.mpv,
+            self._hdr_mode,
+            self._hdr_tone_mapping,
+            self._hdr_target_peak,
+            hdr_badge=self._hdr_badge,
+        )
+        self.render_view.update()
+        label = dict(HDR_MODES).get(self._hdr_mode, self._hdr_mode)
+        if self._hdr_mode == "passthrough":
+            self._show_hud(f"HDR: {label} (restart for 10-bit surface)")
+        else:
+            self._show_hud(f"HDR: {label}")
+
+    def set_hdr_tone_mapping(self, curve: str) -> None:
+        self._hdr_tone_mapping = curve
+        self.settings.setValue("hdr_tone_mapping", self._hdr_tone_mapping)
+        apply_hdr_to_mpv(
+            self.mpv,
+            self._hdr_mode,
+            self._hdr_tone_mapping,
+            self._hdr_target_peak,
+            hdr_badge=self._hdr_badge,
+        )
+        self.render_view.update()
+        self._show_hud(f"Tone-Mapping: {curve}")
+
+    def set_hdr_target_peak(self, peak: object) -> None:
+        self._hdr_target_peak = str(peak)
+        self.settings.setValue("hdr_target_peak", self._hdr_target_peak)
+        apply_hdr_to_mpv(
+            self.mpv,
+            self._hdr_mode,
+            self._hdr_tone_mapping,
+            self._hdr_target_peak,
+            hdr_badge=self._hdr_badge,
+        )
+        self.render_view.update()
+        self._show_hud(f"Target Peak: {self._hdr_target_peak}" + ("" if self._hdr_target_peak == "auto" else " nits"))
+
+    def set_hdr_screenshot_mode(self, mode: str) -> None:
+        self._hdr_screenshot_mode = mode if mode in ("tone_mapped", "native_hdr") else "tone_mapped"
+        self.settings.setValue("hdr_screenshot_mode", self._hdr_screenshot_mode)
+        label = dict(HDR_SCREENSHOT_MODES).get(self._hdr_screenshot_mode, self._hdr_screenshot_mode)
+        self._show_hud(f"HDR Screenshots: {label}")
 
     def clear_shaders(self) -> None:
         if not self._active_shaders and not self._active_custom_shaders:
@@ -6371,17 +6521,19 @@ class SrtMpvPlayer(QMainWindow):
                 threading.Thread(target=strip_png_metadata, args=(path,), daemon=True).start()
             self._screenshot_done.emit(str(path), ok, True)
 
+        use_hdr_tonemap_shot = is_hdr_badge(self._hdr_badge) and self._hdr_screenshot_mode == "tone_mapped"
+        shot_target = "window" if use_hdr_tonemap_shot else "video"
         try:
-            if use_mpv_sub_burn:
+            if use_mpv_sub_burn and not use_hdr_tonemap_shot:
                 self.mpv.command("screenshot-to-file", str(out_path), "subtitles")
                 QTimer.singleShot(80, lambda p=out_path: _finalize_file_shot(p))
             elif not active_sub:
-                self.mpv.command("screenshot-to-file", str(out_path), "video")
+                self.mpv.command("screenshot-to-file", str(out_path), shot_target)
                 QTimer.singleShot(80, lambda p=out_path: _finalize_file_shot(p))
             else:
                 fd, tmp_name = tempfile.mkstemp(prefix="srt_mpv_shot_", suffix=".png")
                 os.close(fd)
-                self.mpv.command("screenshot-to-file", tmp_name, "video")
+                self.mpv.command("screenshot-to-file", tmp_name, shot_target)
                 QTimer.singleShot(80, lambda t=tmp_name, o=str(out_path), s=active_sub: self._screenshot_raw_ready.emit(t, o, s))
         except Exception:
             self._screenshot_done.emit(str(out_path), False, False)
@@ -7576,6 +7728,11 @@ def main() -> None:
     gl_fmt = QSurfaceFormat()
     gl_fmt.setVersion(3, 3)
     gl_fmt.setProfile(QSurfaceFormat.OpenGLContextProfile.CoreProfile)
+    if QSettings("srt-mpv-player", "srt-mpv-player").value("hdr_mode", "auto") == "passthrough":
+        gl_fmt.setRedBufferSize(10)
+        gl_fmt.setGreenBufferSize(10)
+        gl_fmt.setBlueBufferSize(10)
+        gl_fmt.setAlphaBufferSize(2)
     QSurfaceFormat.setDefaultFormat(gl_fmt)
 
     app = QApplication(sys.argv)
