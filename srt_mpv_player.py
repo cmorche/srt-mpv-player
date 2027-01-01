@@ -2,6 +2,9 @@
 import argparse
 import array
 import bisect
+import ctypes
+import gc
+import json
 import locale
 import os
 import re
@@ -93,6 +96,7 @@ from PyQt6.QtGui import (
     QPaintEvent,
     QPen,
     QPixmap,
+    QPixmapCache,
     QPolygonF,
     QRegion,
     QResizeEvent,
@@ -161,6 +165,67 @@ try:
     HAS_QT_DBUS = True
 except ImportError:
     HAS_QT_DBUS = False
+
+try:
+    from PyQt6.QtNetwork import QLocalServer, QLocalSocket
+
+    HAS_QT_NETWORK = True
+except ImportError:
+    HAS_QT_NETWORK = False
+
+_LIBC_MALLOC_TRIM = None
+if sys.platform.startswith("linux"):
+    try:
+        _libc = ctypes.CDLL("libc.so.6")
+        _libc.malloc_trim.argtypes = [ctypes.c_size_t]
+        _libc.malloc_trim.restype = ctypes.c_int
+        _LIBC_MALLOC_TRIM = _libc.malloc_trim
+    except Exception:
+        _LIBC_MALLOC_TRIM = None
+
+
+def _release_os_memory() -> None:
+    """Release unused Python/Qt caches and return free heap pages to the OS."""
+    try:
+        QPixmapCache.clear()
+    except Exception:
+        pass
+    gc.collect()
+    if _LIBC_MALLOC_TRIM is not None:
+        try:
+            _LIBC_MALLOC_TRIM(0)
+        except Exception:
+            pass
+
+
+def _create_slim_mpv(**base_kwargs) -> mpv.MPV:
+    """Create a low-memory libmpv instance with unused Lua scripts disabled and bounded buffers."""
+    slim_core = {
+        "load_scripts": False,
+        "ytdl": False,
+        "load_stats_overlay": False,
+        "load_auto_profiles": "no",
+        "demuxer_max_bytes": "12MiB",
+        "demuxer_max_back_bytes": "4MiB",
+        "demuxer_readahead_secs": 3,
+        "demuxer_donate_buffer": False,
+        "vd_lavc_threads": 2,
+        "hwdec_extra_frames": 2,
+    }
+    slim_modern = {
+        "load_console": False,
+        "load_commands": False,
+        "load_context_menu": False,
+        "load_positioning": False,
+        "load_select": False,
+    }
+    for extra in ({**slim_core, **slim_modern}, slim_core, {}):
+        try:
+            return mpv.MPV(**base_kwargs, **extra)
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return mpv.MPV(**base_kwargs)
+
 
 SRT_TIME_RE = re.compile(
     r"(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})\s*-->\s*(\d{1,2}):(\d{2}):(\d{2})[,.](\d{1,3})"
@@ -1240,6 +1305,7 @@ class SubtitleOverlay(QWidget):
         self._progress_ratio: float = 0.0
         self._sbs_active: bool = False
         self._sbs_depth_px: int = 12
+        self._hibernated_frame: QPixmap | None = None
         self.sbs_hud = SbsCanvasHud()
 
     def paintEvent(self, _event: QPaintEvent) -> None:
@@ -1250,7 +1316,17 @@ class SubtitleOverlay(QWidget):
             rect = QRectF(self.rect())
             is_fs = self.window().isFullScreen()
 
-            if not self._has_video:
+            if self._hibernated_frame is not None and not self._hibernated_frame.isNull():
+                painter.fillRect(rect, QColor("#000000"))
+                scaled = self._hibernated_frame.scaled(
+                    self.size(),
+                    Qt.AspectRatioMode.KeepAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                )
+                px = (self.width() - scaled.width()) // 2
+                py = (self.height() - scaled.height()) // 2
+                painter.drawPixmap(px, py, scaled)
+            elif not self._has_video:
                 painter.fillRect(rect, QColor("#161616"))
                 if self._show_waveform and self._waveform_peaks:
                     peaks = self._waveform_peaks
@@ -1551,6 +1627,11 @@ class MpvRenderView(QOpenGLWidget):
             self.overlay._has_video = has_video
             self.overlay.update()
             self.update()
+
+    def set_hibernated_frame(self, pm: QPixmap | None) -> None:
+        self.overlay._hibernated_frame = pm
+        self.overlay.update()
+        self.update()
 
     def has_video(self) -> bool:
         return self.overlay._has_video
@@ -2369,6 +2450,8 @@ if HAS_QT_DBUS:
                 self._win.load_media(Path(url.toLocalFile()))
 
     class MprisBridge(QObject):
+        _path_registered: bool = False
+
         def __init__(self, window: "SrtMpvPlayer") -> None:
             super().__init__(window)
             self._win = window
@@ -2377,7 +2460,7 @@ if HAS_QT_DBUS:
             self.root_adaptor: MprisRootAdaptor | None = None
             self.player_adaptor: MprisPlayerAdaptor | None = None
 
-            if not self._bus.isConnected():
+            if MprisBridge._path_registered or not self._bus.isConnected():
                 return
 
             self.root_adaptor = MprisRootAdaptor(self, window)
@@ -2389,6 +2472,7 @@ if HAS_QT_DBUS:
                 QDBusConnection.RegisterOption.ExportAdaptors,
             ):
                 return
+            MprisBridge._path_registered = True
 
             if self._bus.registerService(MPRIS_SERVICE):
                 self._service_name = MPRIS_SERVICE
@@ -2396,6 +2480,9 @@ if HAS_QT_DBUS:
                 inst = f"{MPRIS_SERVICE}.instance{os.getpid()}"
                 if self._bus.registerService(inst):
                     self._service_name = inst
+                else:
+                    self._bus.unregisterObject(MPRIS_PATH)
+                    MprisBridge._path_registered = False
 
         def emit_properties(self, changed: dict) -> None:
             if not self._service_name or not changed:
@@ -2421,6 +2508,7 @@ if HAS_QT_DBUS:
                 self._bus.unregisterObject(MPRIS_PATH)
                 self._bus.unregisterService(self._service_name)
                 self._service_name = None
+                MprisBridge._path_registered = False
 
 
 class BaseWhisperWorker(QThread):
@@ -3483,9 +3571,11 @@ class SrtMpvPlayer(QMainWindow):
         self._waveform_peaks: list[float] = []
 
         self._thumb_worker = ThumbnailWorker()
-        self._thumb_worker.start()
         self._thumb_cache: OrderedDict[tuple[str, int, int], QPixmap] = OrderedDict()
         self._hover_state: tuple[int, QPoint] | None = None
+        self._hibernated: bool = False
+        self._hibernated_pos_ms: int = 0
+        self._waking_from_hibernate: bool = False
 
         self.current_media: Path | None = None
         self._srt_path: Path | None = None
@@ -3545,7 +3635,7 @@ class SrtMpvPlayer(QMainWindow):
                 return
             self._mpv_log_error_sig.emit(f"mpv/{component}: {clean}")
 
-        self.mpv = mpv.MPV(
+        self.mpv = _create_slim_mpv(
             vo="libmpv",
             hwdec=self.hwdec_pref,
             keep_open="yes",
@@ -3615,6 +3705,11 @@ class SrtMpvPlayer(QMainWindow):
         self._thumb_debounce_timer.setSingleShot(True)
         self._thumb_debounce_timer.setInterval(50)
         self._thumb_debounce_timer.timeout.connect(self._dispatch_thumb_request)
+
+        self._hibernate_timer = QTimer(self)
+        self._hibernate_timer.setSingleShot(True)
+        self._hibernate_timer.setInterval(30_000)
+        self._hibernate_timer.timeout.connect(self._hibernate_idle)
 
         self._reembed_debounce_timer = QTimer(self)
         self._reembed_debounce_timer.setSingleShot(True)
@@ -4205,6 +4300,10 @@ class SrtMpvPlayer(QMainWindow):
         if not self.render_view.has_video():
             self._show_hud("Frame step: video only")
             return
+        if self._hibernated:
+            self._wake_from_hibernate(play=False)
+            QTimer.singleShot(140, lambda fwd=forward: self.step_frame(fwd))
+            return
         try:
             self.mpv.command("frame-step" if forward else "frame-back-step")
         except Exception as exc:
@@ -4249,6 +4348,8 @@ class SrtMpvPlayer(QMainWindow):
         req = self._pending_thumb_req
         self._pending_thumb_req = None
         if req is not None:
+            if not self._thumb_worker.isRunning():
+                self._thumb_worker.start()
             self._thumb_worker.request(*req)
 
     def _on_scrub_leave(self) -> None:
@@ -4267,7 +4368,7 @@ class SrtMpvPlayer(QMainWindow):
         key = (media_str, step, bucket)
         self._thumb_cache[key] = pm
         self._thumb_cache.move_to_end(key)
-        while len(self._thumb_cache) > 160:
+        while len(self._thumb_cache) > 48:
             self._thumb_cache.popitem(last=False)
 
         if self._hover_state is not None and self.scrub_popup.isVisible():
@@ -4618,6 +4719,17 @@ class SrtMpvPlayer(QMainWindow):
         self._refresh_status_bar()
 
     def _on_mpv_file_loaded(self) -> None:
+        if self._waking_from_hibernate:
+            self._waking_from_hibernate = False
+            self.render_view.set_hibernated_frame(None)
+            try:
+                self._paused = bool(self.mpv.pause)
+            except Exception:
+                pass
+            self._refresh_playback_ui()
+            self._refresh_status_bar()
+            return
+
         has_vid = False
         try:
             tracks = self.mpv.track_list or []
@@ -4788,6 +4900,8 @@ class SrtMpvPlayer(QMainWindow):
     def current_pos_ms(self) -> int:
         if self._closing:
             return 0
+        if self._hibernated:
+            return self._hibernated_pos_ms
         try:
             pos = self.mpv.time_pos
         except mpv.ShutdownError:
@@ -4838,6 +4952,85 @@ class SrtMpvPlayer(QMainWindow):
         self._sync_subtitle()
         self._update_keep_above()
         self._emit_mpris({"PlaybackStatus": self.mpris_playback_status()})
+        self._schedule_hibernate_check()
+
+    def _schedule_hibernate_check(self) -> None:
+        if self._closing or not hasattr(self, "_hibernate_timer"):
+            return
+        if (
+            self.current_media is not None
+            and not self._hibernated
+            and not self.is_actively_playing()
+            and (self.isMinimized() or not self.isActiveWindow())
+            and self._worker is None
+            and self._wave_worker is None
+        ):
+            if not self._hibernate_timer.isActive():
+                self._hibernate_timer.start()
+        else:
+            self._hibernate_timer.stop()
+
+    def _hibernate_idle(self) -> None:
+        if (
+            self._closing
+            or self._hibernated
+            or self.current_media is None
+            or self.is_actively_playing()
+            or (self.isActiveWindow() and not self.isMinimized())
+            or self._worker is not None
+            or self._wave_worker is not None
+        ):
+            return
+        self._hibernated_pos_ms = self.current_pos_ms()
+        if self.render_view.has_video() and self.render_view.is_gl_ready():
+            try:
+                img = self.render_view.grabFramebuffer()
+                if not img.isNull():
+                    if img.width() > 1280 or img.height() > 720:
+                        img = img.scaled(
+                            1280,
+                            720,
+                            Qt.AspectRatioMode.KeepAspectRatio,
+                            Qt.TransformationMode.SmoothTransformation,
+                        )
+                    self.render_view.set_hibernated_frame(QPixmap.fromImage(img))
+            except Exception:
+                pass
+        self._thumb_cache.clear()
+        self._hibernated = True
+        try:
+            self.mpv.command("stop")
+        except Exception:
+            pass
+        _release_os_memory()
+
+    def _wake_from_hibernate(self, play: bool = False, seek_ms: int | None = None) -> bool:
+        if not self._hibernated or self.current_media is None:
+            return False
+        target_ms = seek_ms if seek_ms is not None else self._hibernated_pos_ms
+        if self._duration_ms > 0:
+            target_ms = max(0, min(self._duration_ms, target_ms))
+        else:
+            target_ms = max(0, target_ms)
+        self._hibernated = False
+        self._waking_from_hibernate = True
+        self._hibernate_timer.stop()
+        try:
+            self.mpv.pause = not play
+            self.mpv.speed = self._playback_rate
+            self.mpv.volume = self._volume * 100.0
+            self.mpv.mute = self._muted
+            self.mpv.start = f"{target_ms / 1000.0:.3f}"
+            self.mpv.command("loadfile", str(self.current_media), "replace")
+            self.mpv.start = "none"
+        except Exception:
+            self._waking_from_hibernate = False
+            self.render_view.set_hibernated_frame(None)
+            return False
+        self._paused = not play
+        self._eof = False
+        self._refresh_playback_ui()
+        return True
 
     def _ensure_transcript_expanded(self) -> None:
         total = sum(self.splitter.sizes())
@@ -4930,8 +5123,14 @@ class SrtMpvPlayer(QMainWindow):
 
     def changeEvent(self, event: QEvent) -> None:
         super().changeEvent(event)
-        if event.type() == QEvent.Type.WindowStateChange:
+        etype = event.type()
+        if etype == QEvent.Type.WindowStateChange:
             self._apply_fullscreen_chrome(self.isFullScreen())
+            if self.isMinimized():
+                self._thumb_cache.clear()
+            self._schedule_hibernate_check()
+        elif etype == QEvent.Type.ActivationChange:
+            self._schedule_hibernate_check()
 
     def _apply_fullscreen_chrome(self, is_fs: bool) -> None:
         if not hasattr(self, "_fs_hide_timer"):
@@ -5421,6 +5620,10 @@ class SrtMpvPlayer(QMainWindow):
             threading.Thread(target=_save_card, args=(card, out_path), daemon=True).start()
             return
 
+        if self._hibernated:
+            self._wake_from_hibernate(play=False)
+            QTimer.singleShot(180, self.save_screenshot)
+            return
         self.render_view.trigger_flash()
         out_path = self._next_screenshot_path()
 
@@ -6021,6 +6224,10 @@ class SrtMpvPlayer(QMainWindow):
             return
 
         self._cancel_inline_edit()
+        self._hibernate_timer.stop()
+        self._hibernated = False
+        self._waking_from_hibernate = False
+        self.render_view.set_hibernated_frame(None)
         self.scrub_popup.hide()
         self._hover_state = None
         self._thumb_debounce_timer.stop()
@@ -6105,6 +6312,10 @@ class SrtMpvPlayer(QMainWindow):
     def set_paused(self, paused: bool) -> None:
         if self.current_media is None:
             return
+        if self._hibernated:
+            if not paused:
+                self._wake_from_hibernate(play=True, seek_ms=0 if self._eof else None)
+            return
         if not paused and self._eof:
             self.seek_to(0)
         self.mpv.pause = paused
@@ -6113,8 +6324,13 @@ class SrtMpvPlayer(QMainWindow):
 
     def stop_playback(self) -> None:
         self._cancel_inline_edit()
+        self._hibernate_timer.stop()
+        self._hibernated = False
+        self._waking_from_hibernate = False
+        self.render_view.set_hibernated_frame(None)
         self.scrub_popup.hide()
         self._thumb_worker.cancel_current()
+        self._thumb_cache.clear()
         self._clear_ab_loop(announce=False)
         self._clear_waveform()
         self.mpv.command("stop")
@@ -6125,9 +6341,13 @@ class SrtMpvPlayer(QMainWindow):
         self._update_time_label(0, 0)
         self.render_view.set_has_video(False)
         self._refresh_playback_ui()
+        _release_os_memory()
 
     def toggle_play(self) -> None:
         if self.current_media is None:
+            return
+        if self._hibernated:
+            self._wake_from_hibernate(play=True, seek_ms=0 if self._eof else None)
             return
         if self._eof:
             self.seek_to(0)
@@ -6143,6 +6363,11 @@ class SrtMpvPlayer(QMainWindow):
         if self.current_media is None:
             return
         target = max(0, min(self._duration_ms, pos_ms)) if self._duration_ms > 0 else max(0, pos_ms)
+        if self._hibernated:
+            self._wake_from_hibernate(play=False, seek_ms=target)
+            if self._mpris:
+                self._mpris.emit_seeked(target)
+            return
         try:
             self.mpv.command("seek", target / 1000.0, "absolute", "exact")
         except Exception:
@@ -6197,6 +6422,9 @@ class SrtMpvPlayer(QMainWindow):
         if target is None or self.current_media is None:
             return
         clamped = max(0, min(self._duration_ms, target)) if self._duration_ms > 0 else max(0, target)
+        if self._hibernated:
+            self._wake_from_hibernate(play=False, seek_ms=clamped)
+            return
         try:
             self.mpv.command("seek", clamped / 1000.0, "absolute", "keyframes")
         except Exception:
@@ -6440,6 +6668,7 @@ class SrtMpvPlayer(QMainWindow):
             self._minimal_hide_timer,
             self._lock_poll_timer,
             self._thumb_debounce_timer,
+            self._hibernate_timer,
             self._reembed_debounce_timer,
             self._drag_seek_timer,
             self._aspect_resize_timer,
@@ -6468,8 +6697,10 @@ class SrtMpvPlayer(QMainWindow):
             self._mpris.close()
         self._stop_worker()
         self._stop_waveform_worker()
-        self._thumb_worker.shutdown()
-        self._thumb_worker.wait(500)
+        self._thumb_cache.clear()
+        if self._thumb_worker.isRunning():
+            self._thumb_worker.shutdown()
+            self._thumb_worker.wait(500)
         for w in list(self._retired_workers):
             if not w.wait(400):
                 w.force_kill()
@@ -6479,8 +6710,10 @@ class SrtMpvPlayer(QMainWindow):
                 w.force_kill()
                 w.wait(250)
 
+        self.render_view.set_hibernated_frame(None)
         self.render_view.shutdown_gl()
         self.mpv.terminate()
+        _release_os_memory()
         event.accept()
 
 
@@ -6510,6 +6743,33 @@ def forward_to_existing_instance(file_path: Path | None) -> bool:
     )
     reply = bus.call(raise_msg)
     return reply.type() != QDBusMessage.MessageType.ErrorMessage
+
+
+def _ipc_server_name() -> str:
+    if hasattr(os, "getuid"):
+        return f"srt-mpv-player-{os.getuid()}"
+    user = re.sub(r"[^A-Za-z0-9_.-]+", "_", os.environ.get("USERNAME", "user"))
+    return f"srt-mpv-player-{user}"
+
+
+def _send_to_primary_host(payload: dict) -> bool:
+    if not HAS_QT_NETWORK:
+        return False
+    sock = QLocalSocket()
+    sock.connectToServer(_ipc_server_name())
+    if not sock.waitForConnected(250):
+        return False
+    try:
+        data = (json.dumps(payload) + "\n").encode("utf-8")
+        sock.write(data)
+        sock.flush()
+        sock.waitForBytesWritten(500)
+        if sock.waitForReadyRead(1500):
+            resp = bytes(sock.readAll()).decode("utf-8", errors="ignore").strip()
+            return resp == "OK"
+    finally:
+        sock.disconnectFromServer()
+    return False
 
 
 def main() -> None:
@@ -6542,8 +6802,9 @@ def main() -> None:
     parser.add_argument("--whisper-model", type=Path, default=None, help="Path to GGML .bin model file")
     parser.add_argument("--force-transcribe", action="store_true", help="Ignore existing .srt and re-transcribe")
     parser.add_argument("--invert-gestures", action="store_true", default=None, help="Invert two-finger scrub/volume direction")
-    parser.add_argument("--new-instance", action="store_true", help="Always spawn a separate window (default)")
+    parser.add_argument("--new-instance", action="store_true", help="Open a new window (shares host process unless --separate-process)")
     parser.add_argument("--reuse-instance", action="store_true", help="Forward file to an existing window instead of opening a new one")
+    parser.add_argument("--separate-process", action="store_true", help="Force an isolated OS process instead of sharing the multi-window host")
     args = parser.parse_args()
 
     gl_fmt = QSurfaceFormat()
@@ -6563,11 +6824,133 @@ def main() -> None:
         "reuse_existing_instance", False, type=bool
     )
     should_reuse = (args.reuse_instance or reuse_pref) and not args.new_instance
+
+    if not args.separate_process:
+        ipc_payload = {
+            "file": str(args.file.resolve()) if args.file is not None else None,
+            "reuse": should_reuse,
+            "backend": args.backend,
+            "model": args.model,
+            "device": args.device,
+            "hwdec": args.hwdec,
+            "audio_shot_size": args.audio_shot_size,
+            "whisper_cli": str(args.whisper_cli) if args.whisper_cli else None,
+            "whisper_model": str(args.whisper_model) if args.whisper_model else None,
+            "force_transcribe": bool(args.force_transcribe),
+            "invert_gestures": args.invert_gestures,
+        }
+        if _send_to_primary_host(ipc_payload):
+            sys.exit(0)
+
     if should_reuse and forward_to_existing_instance(args.file):
         sys.exit(0)
 
-    win = SrtMpvPlayer(
-        initial_file=args.file,
+    windows: list[SrtMpvPlayer] = []
+
+    def _spawn_window(
+        file_path: Path | None,
+        *,
+        backend: str | None = None,
+        model_size: str | None = None,
+        device_pref: str | None = None,
+        hwdec: str | None = None,
+        audio_shot_size: str | None = None,
+        whisper_cli: Path | None = None,
+        whisper_model: Path | None = None,
+        force_transcribe: bool = False,
+        invert_gestures: bool | None = None,
+    ) -> SrtMpvPlayer:
+        w = SrtMpvPlayer(
+            initial_file=file_path,
+            backend=backend,
+            model_size=model_size,
+            device_pref=device_pref,
+            hwdec=hwdec,
+            audio_shot_size=audio_shot_size,
+            whisper_cli=whisper_cli,
+            whisper_model=whisper_model,
+            force_transcribe=force_transcribe,
+            invert_gestures=invert_gestures,
+        )
+        w.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose, True)
+        windows.append(w)
+
+        def _on_destroyed(_obj=None, target=w) -> None:
+            if target in windows:
+                windows.remove(target)
+            _release_os_memory()
+
+        w.destroyed.connect(_on_destroyed)
+        w.show()
+        return w
+
+    server: QLocalServer | None = None
+    if HAS_QT_NETWORK and not args.separate_process:
+        srv_name = _ipc_server_name()
+        QLocalServer.removeServer(srv_name)
+        server = QLocalServer(app)
+        if server.listen(srv_name):
+            def _handle_ipc_connection() -> None:
+                assert server is not None
+                while server.hasPendingConnections():
+                    conn = server.nextPendingConnection()
+                    if conn is None:
+                        continue
+                    if conn.waitForReadyRead(1000):
+                        raw = bytes(conn.readAll()).decode("utf-8", errors="ignore").strip()
+                        try:
+                            req = json.loads(raw)
+                        except Exception:
+                            req = {}
+                        f_str = req.get("file")
+                        f_path = Path(f_str) if f_str else None
+                        want_reuse = bool(req.get("reuse", False))
+                        if want_reuse and windows:
+                            target = next((w for w in reversed(windows) if not w._closing), None)
+                            if target is not None:
+                                if f_path is not None:
+                                    target.load_media(f_path, force_transcribe=bool(req.get("force_transcribe", False)))
+                                target.showNormal()
+                                target.raise_()
+                                target.activateWindow()
+                            else:
+                                _spawn_window(
+                                    f_path,
+                                    backend=req.get("backend"),
+                                    model_size=req.get("model"),
+                                    device_pref=req.get("device"),
+                                    hwdec=req.get("hwdec"),
+                                    audio_shot_size=req.get("audio_shot_size"),
+                                    whisper_cli=Path(req["whisper_cli"]) if req.get("whisper_cli") else None,
+                                    whisper_model=Path(req["whisper_model"]) if req.get("whisper_model") else None,
+                                    force_transcribe=bool(req.get("force_transcribe", False)),
+                                    invert_gestures=req.get("invert_gestures"),
+                                )
+                        else:
+                            _spawn_window(
+                                f_path,
+                                backend=req.get("backend"),
+                                model_size=req.get("model"),
+                                device_pref=req.get("device"),
+                                hwdec=req.get("hwdec"),
+                                audio_shot_size=req.get("audio_shot_size"),
+                                whisper_cli=Path(req["whisper_cli"]) if req.get("whisper_cli") else None,
+                                whisper_model=Path(req["whisper_model"]) if req.get("whisper_model") else None,
+                                force_transcribe=bool(req.get("force_transcribe", False)),
+                                invert_gestures=req.get("invert_gestures"),
+                            )
+                        conn.write(b"OK\n")
+                        conn.flush()
+                        conn.waitForBytesWritten(500)
+                    conn.disconnectFromServer()
+                    conn.deleteLater()
+
+            server.newConnection.connect(_handle_ipc_connection)
+        else:
+            server = None
+
+    _spawn_window(
+        args.file,
         backend=args.backend,
         model_size=args.model,
         device_pref=args.device,
@@ -6578,8 +6961,10 @@ def main() -> None:
         force_transcribe=args.force_transcribe,
         invert_gestures=args.invert_gestures,
     )
-    win.show()
-    sys.exit(app.exec())
+    rc = app.exec()
+    if server is not None:
+        server.close()
+    sys.exit(rc)
 
 
 if __name__ == "__main__":
