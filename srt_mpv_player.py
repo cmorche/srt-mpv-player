@@ -1656,6 +1656,15 @@ class MpvRenderView(QOpenGLWidget):
         self._sbs_hud_hide_timer.setInterval(2500)
         self._sbs_hud_hide_timer.timeout.connect(self._on_sbs_hud_timeout)
 
+        self._double_click_fullscreen: bool = False
+        self._suppress_click_release: bool = False
+        self._click_timer = QTimer(self)
+        self._click_timer.setSingleShot(True)
+        self._click_timer.timeout.connect(self._emit_deferred_play_pause)
+
+    def _emit_deferred_play_pause(self) -> None:
+        self.play_pause_requested.emit()
+
     def is_gl_ready(self) -> bool:
         return self._gl_initialized and self._mpv_ctx is not None
 
@@ -2070,6 +2079,14 @@ class MpvRenderView(QOpenGLWidget):
 
     def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
         if event.button() == Qt.MouseButton.LeftButton:
+            if self._double_click_fullscreen and not (self.overlay._sbs_active and self._sbs_hud_consumed_press):
+                self._click_timer.stop()
+                self._suppress_click_release = True
+                self._drag_origin = None
+                self._drag_started = False
+                self.fullscreen_requested.emit()
+                event.accept()
+                return
             self._drag_origin = event.position()
             self._drag_started = False
             event.accept()
@@ -2140,6 +2157,13 @@ class MpvRenderView(QOpenGLWidget):
                 event.accept()
                 return
 
+        if self._suppress_click_release and event.button() == Qt.MouseButton.LeftButton:
+            self._suppress_click_release = False
+            self._drag_origin = None
+            self._drag_started = False
+            event.accept()
+            return
+
         was_click = (
             event.button() == Qt.MouseButton.LeftButton
             and not self._drag_started
@@ -2149,7 +2173,11 @@ class MpvRenderView(QOpenGLWidget):
         self._drag_origin = None
         self._drag_started = False
         if was_click:
-            self.play_pause_requested.emit()
+            if self._double_click_fullscreen:
+                interval = max(120, min(260, QApplication.doubleClickInterval()))
+                self._click_timer.start(interval)
+            else:
+                self.play_pause_requested.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -3360,6 +3388,8 @@ class SettingsDialog(QDialog):
         self.chk_reuse_instance.setChecked(bool(cfg.get("reuse_existing_instance", False)))
         self.chk_resume_playback = QCheckBox("Remember playback position (resume where you left off)")
         self.chk_resume_playback.setChecked(bool(cfg.get("resume_playback", True)))
+        self.chk_dblclick_fs = QCheckBox("Double-click video to toggle fullscreen")
+        self.chk_dblclick_fs.setChecked(bool(cfg.get("double_click_fullscreen", False)))
         self.chk_keep_top = QCheckBox("Keep window on top while playing")
         self.chk_keep_top.setChecked(bool(cfg["keep_on_top_playing"]))
         self.chk_waveform = QCheckBox("Show audio waveform background (audio-only files)")
@@ -3378,6 +3408,7 @@ class SettingsDialog(QDialog):
             self.chk_fit_window,
             self.chk_reuse_instance,
             self.chk_resume_playback,
+            self.chk_dblclick_fs,
             self.chk_keep_top,
             self.chk_waveform,
             self.chk_burn_subs,
@@ -3637,6 +3668,7 @@ class SettingsDialog(QDialog):
         self.recent_files_spin.setValue(10)
         self.chk_reuse_instance.setChecked(False)
         self.chk_resume_playback.setChecked(True)
+        self.chk_dblclick_fs.setChecked(False)
         self.chk_keep_top.setChecked(True)
         self.chk_auto_transcribe.setChecked(True)
         self.chk_waveform.setChecked(True)
@@ -3675,6 +3707,7 @@ class SettingsDialog(QDialog):
             "recent_files_limit": int(self.recent_files_spin.value()),
             "reuse_existing_instance": self.chk_reuse_instance.isChecked(),
             "resume_playback": self.chk_resume_playback.isChecked(),
+            "double_click_fullscreen": self.chk_dblclick_fs.isChecked(),
             "auto_transcribe": self.chk_auto_transcribe.isChecked(),
             "keep_on_top_playing": self.chk_keep_top.isChecked(),
             "show_waveform": self.chk_waveform.isChecked(),
@@ -3841,6 +3874,7 @@ class SrtMpvPlayer(QMainWindow):
         self._loop_file: bool = False
         self._show_stats_overlay: bool = False
         self._resume_playback: bool = self.settings.value("resume_playback", True, type=bool)
+        self._double_click_fullscreen: bool = self.settings.value("double_click_fullscreen", False, type=bool)
 
         self.current_media: Path | None = None
         self._srt_path: Path | None = None
@@ -4133,6 +4167,7 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.set_show_subtitles(self._show_subtitles)
         self.render_view.set_show_waveform(self._show_waveform)
         self.render_view.set_sbs_depth_px(self._sbs_depth_px)
+        self.render_view._double_click_fullscreen = self._double_click_fullscreen
         self.player_layout.addWidget(self.render_view, stretch=1)
 
         # Compact MPC-HC / Qute Theater transport strip
@@ -4490,6 +4525,7 @@ class SrtMpvPlayer(QMainWindow):
             "recent_files_limit": self._recent_files_limit,
             "reuse_existing_instance": self._reuse_existing_instance,
             "resume_playback": self._resume_playback,
+            "double_click_fullscreen": self._double_click_fullscreen,
             "auto_transcribe": self._auto_transcribe,
             "keep_on_top_playing": self._keep_on_top_playing,
             "show_waveform": self._show_waveform,
@@ -4544,6 +4580,10 @@ class SrtMpvPlayer(QMainWindow):
             self._recent_files = self._recent_files[: self._recent_files_limit]
         self._reuse_existing_instance = bool(cfg.get("reuse_existing_instance", False))
         self._resume_playback = bool(cfg.get("resume_playback", True))
+        self._double_click_fullscreen = bool(cfg.get("double_click_fullscreen", False))
+        self.render_view._double_click_fullscreen = self._double_click_fullscreen
+        if not self._double_click_fullscreen:
+            self.render_view._click_timer.stop()
         self._auto_transcribe = bool(cfg.get("auto_transcribe", True))
         self._update_sbs_state()
         self._keep_on_top_playing = bool(cfg["keep_on_top_playing"])
@@ -4613,6 +4653,7 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("recent_files", self._recent_files)
         self.settings.setValue("reuse_existing_instance", self._reuse_existing_instance)
         self.settings.setValue("resume_playback", self._resume_playback)
+        self.settings.setValue("double_click_fullscreen", self._double_click_fullscreen)
         self.settings.setValue("minimal_view", self._minimal_view)
         self.settings.setValue("auto_transcribe", self._auto_transcribe)
         self.settings.setValue("keep_on_top_playing", self._keep_on_top_playing)
@@ -7393,6 +7434,7 @@ class SrtMpvPlayer(QMainWindow):
             self._stats_timer,
             self.render_view._sbs_cursor_timer,
             self.render_view._sbs_hud_hide_timer,
+            self.render_view._click_timer,
         ):
             timer.stop()
         self._cancel_inline_edit()
