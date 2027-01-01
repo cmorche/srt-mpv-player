@@ -1491,6 +1491,7 @@ class MpvRenderView(QOpenGLWidget):
     transcript_toggle_requested = pyqtSignal()
     mute_toggle_requested = pyqtSignal()
     keep_on_top_toggle_requested = pyqtSignal()
+    status_bar_toggle_requested = pyqtSignal()
     burn_subs_toggle_requested = pyqtSignal()
     copy_clip_toggle_requested = pyqtSignal()
     waveform_toggle_requested = pyqtSignal()
@@ -2046,6 +2047,11 @@ class MpvRenderView(QOpenGLWidget):
             return
         win = self.window()
         menu = QMenu(self)
+        menu.setStyleSheet(
+            "QMenu { min-width: 175px; padding: 4px 0px; }"
+            "QMenu::item { padding: 5px 30px 5px 14px; }"
+            "QMenu::right-arrow { margin-right: 6px; }"
+        )
 
         # File submenu
         file_menu = menu.addMenu("File")
@@ -2086,10 +2092,24 @@ class MpvRenderView(QOpenGLWidget):
         act_top.setChecked(bool(getattr(win, "_keep_on_top_playing", True)))
         view_menu.addSeparator()
         act_trans = view_menu.addAction("Toggle Transcript Sidebar (T)")
+        act_trans.setCheckable(True)
+        act_trans.setChecked(bool(getattr(win, "_pre_fs_sidebar", False)))
+        act_status_bar = view_menu.addAction("Show Status Bar")
+        act_status_bar.setCheckable(True)
+        act_status_bar.setChecked(bool(getattr(win, "_show_status_bar", True)))
         act_wave = view_menu.addAction("Audio Waveform Background")
         act_wave.setCheckable(True)
         act_wave.setChecked(bool(getattr(win, "_show_waveform", True)))
         view_menu.addSeparator()
+        zoom_menu = view_menu.addMenu("Video Zoom")
+        zoom_menu.setEnabled(self.has_video())
+        zoom_preset_actions: dict = {}
+        cur_zoom = int(getattr(win, "_video_zoom_pct", 100))
+        for pct in VIDEO_ZOOM_PRESETS:
+            act_z = zoom_menu.addAction(f"{pct}%")
+            act_z.setCheckable(True)
+            act_z.setChecked(cur_zoom == pct)
+            zoom_preset_actions[act_z] = pct
         active_shaders = set(getattr(win, "_active_shaders", set()))
         shader_menu_title = (
             f"Video Shaders ({len(active_shaders)} active)" if active_shaders else "Video Shaders"
@@ -2122,15 +2142,6 @@ class MpvRenderView(QOpenGLWidget):
             act_r.setCheckable(True)
             act_r.setChecked(abs(cur_rate - r) < 1e-3)
             speed_preset_actions[act_r] = r
-        zoom_menu = playback_menu.addMenu("Video Zoom")
-        zoom_menu.setEnabled(self.has_video())
-        zoom_preset_actions: dict = {}
-        cur_zoom = int(getattr(win, "_video_zoom_pct", 100))
-        for pct in VIDEO_ZOOM_PRESETS:
-            act_z = zoom_menu.addAction(f"{pct}%")
-            act_z.setCheckable(True)
-            act_z.setChecked(cur_zoom == pct)
-            zoom_preset_actions[act_z] = pct
 
         audio_actions: dict = {}
         sub_actions: dict = {}
@@ -2265,6 +2276,8 @@ class MpvRenderView(QOpenGLWidget):
             self.font_step_requested.emit(-2)
         elif chosen is act_trans:
             self.transcript_toggle_requested.emit()
+        elif chosen is act_status_bar:
+            self.status_bar_toggle_requested.emit()
         elif chosen is act_retrans:
             self.transcribe_requested.emit()
         elif act_cancel_queue is not None and chosen is act_cancel_queue:
@@ -3636,7 +3649,8 @@ class SrtMpvPlayer(QMainWindow):
         self._programmatic_scroll: bool = False
         self._volume: float = max(0.0, min(1.0, float(self.settings.value("volume", 0.8))))
         self._playback_rate: float = float(self.settings.value("rate", 1.0))
-        self._pre_fs_sidebar: bool = self.settings.value("show_transcript", True, type=bool)
+        self._pre_fs_sidebar: bool = self.settings.value("show_transcript", False, type=bool)
+        self._show_status_bar: bool = self.settings.value("show_status_bar", True, type=bool)
         self._keep_on_top_playing: bool = self.settings.value("keep_on_top_playing", True, type=bool)
         self._burn_subs_screenshot: bool = self.settings.value("burn_subs_screenshot", True, type=bool)
         self._copy_screenshot_clipboard: bool = self.settings.value("copy_screenshot_clipboard", True, type=bool)
@@ -4025,6 +4039,7 @@ class SrtMpvPlayer(QMainWindow):
         )
         self.inline_editor.installEventFilter(self)
 
+        self.top_bar.setVisible(self._show_status_bar)
         self.transcript_panel.setVisible(self._pre_fs_sidebar)
         self.splitter.setStretchFactor(0, 1)
         self.splitter.setStretchFactor(1, 0)
@@ -4093,6 +4108,7 @@ class SrtMpvPlayer(QMainWindow):
         )
         self.render_view.mute_toggle_requested.connect(self.toggle_mute)
         self.render_view.keep_on_top_toggle_requested.connect(self.toggle_keep_on_top)
+        self.render_view.status_bar_toggle_requested.connect(self.toggle_status_bar)
         self.render_view.burn_subs_toggle_requested.connect(self.toggle_burn_subs)
         self.render_view.copy_clip_toggle_requested.connect(self.toggle_copy_clip)
         self.render_view.waveform_toggle_requested.connect(self.toggle_waveform)
@@ -4300,6 +4316,7 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("auto_transcribe", self._auto_transcribe)
         self.settings.setValue("keep_on_top_playing", self._keep_on_top_playing)
         self.settings.setValue("show_waveform", self._show_waveform)
+        self.settings.setValue("show_status_bar", self._show_status_bar)
         self.settings.setValue("active_shaders", sorted(self._active_shaders))
         self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
         self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
@@ -5142,12 +5159,13 @@ class SrtMpvPlayer(QMainWindow):
         else:
             self.player_layout.setContentsMargins(2, 2, 2, 2)
             self.player_layout.setSpacing(2)
-            self.top_bar.setVisible(True)
+            self.top_bar.setVisible(self._show_status_bar)
             self.controls_bar.setVisible(True)
             self.btn_transcript.blockSignals(True)
             self.btn_transcript.setChecked(self._pre_fs_sidebar)
             self.btn_transcript.blockSignals(False)
-            self.transcript_panel.setVisible(self._pre_fs_sidebar)
+            self.top_bar.setVisible(self._show_status_bar)
+        self.transcript_panel.setVisible(self._pre_fs_sidebar)
         self.render_view.update_sbs_hud_state(is_fullscreen=is_fs)
         self.render_view.refresh_overlay()
 
@@ -5589,6 +5607,14 @@ class SrtMpvPlayer(QMainWindow):
         self._show_hud(
             "Copy Shot to Clipboard: ON" if self._copy_screenshot_clipboard else "Copy Shot to Clipboard: OFF"
         )
+
+    def toggle_status_bar(self) -> None:
+        self._show_status_bar = not self._show_status_bar
+        self.settings.setValue("show_status_bar", self._show_status_bar)
+        self._sync_chrome_visibility()
+        if not self.isFullScreen():
+            self._schedule_aspect_snap()
+        self._show_hud("Status Bar: ON" if self._show_status_bar else "Status Bar: OFF")
 
     def toggle_waveform(self) -> None:
         self._show_waveform = not self._show_waveform
@@ -6752,6 +6778,7 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
         self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
         self.settings.setValue("show_waveform", self._show_waveform)
+        self.settings.setValue("show_status_bar", self._show_status_bar)
         self._persist_settings()
         if not self.isFullScreen():
             self.settings.setValue("geometry", self.saveGeometry())
