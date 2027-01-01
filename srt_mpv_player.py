@@ -46,7 +46,12 @@ if _SCRIPT_DIR not in sys.path:
 
 from srt_mpv.platform_utils import ResourceMonitor, TranscriptionLock, infer_gpu_vendor
 from srt_mpv.sbs_hud import SBS_MODES, SBS_NAME_RE, SbsCanvasHud, detect_sbs_video
-from srt_mpv.shaders import SHADER_PRESET_MAP, SHADER_PRESETS, apply_shaders_to_mpv
+from srt_mpv.shaders import (
+    MUTUALLY_EXCLUSIVE_SCALERS,
+    SHADER_PRESET_MAP,
+    SHADER_PRESETS,
+    apply_shaders_to_mpv,
+)
 from srt_mpv.subtitles import (
     Cue,
     _to_ms,
@@ -1503,6 +1508,8 @@ class MpvRenderView(QOpenGLWidget):
     clear_recent_requested = pyqtSignal()
     live3d_requested = pyqtSignal()
     shader_toggled = pyqtSignal(str)
+    custom_shader_toggled = pyqtSignal(str)
+    custom_shader_import_requested = pyqtSignal()
     shaders_clear_requested = pyqtSignal()
 
     def __init__(self, player: mpv.MPV, parent: QWidget | None = None) -> None:
@@ -2111,21 +2118,41 @@ class MpvRenderView(QOpenGLWidget):
             act_z.setChecked(cur_zoom == pct)
             zoom_preset_actions[act_z] = pct
         active_shaders = set(getattr(win, "_active_shaders", set()))
+        custom_shaders = list(getattr(win, "_custom_shaders", []))
+        active_custom_shaders = set(getattr(win, "_active_custom_shaders", set()))
+        total_active_shaders = len(active_shaders) + len(active_custom_shaders)
         shader_menu_title = (
-            f"Video Shaders ({len(active_shaders)} active)" if active_shaders else "Video Shaders"
+            f"Video Shaders ({total_active_shaders} active)" if total_active_shaders else "Video Shaders"
         )
         shaders_menu = view_menu.addMenu(shader_menu_title)
         shaders_menu.setEnabled(self.has_video())
         shader_actions: dict = {}
-        for preset in SHADER_PRESETS:
+        custom_shader_actions: dict = {}
+        for preset in (p for p in SHADER_PRESETS if p.category == "enhance"):
             act_sh = shaders_menu.addAction(preset.label)
             act_sh.setCheckable(True)
             act_sh.setChecked(preset.id in active_shaders)
             act_sh.setToolTip(preset.description)
             shader_actions[act_sh] = preset.id
         shaders_menu.addSeparator()
+        for preset in (p for p in SHADER_PRESETS if p.category == "scale"):
+            act_sh = shaders_menu.addAction(preset.label)
+            act_sh.setCheckable(True)
+            act_sh.setChecked(preset.id in active_shaders)
+            act_sh.setToolTip(preset.description)
+            shader_actions[act_sh] = preset.id
+        if custom_shaders:
+            shaders_menu.addSeparator()
+            for c_path in custom_shaders:
+                act_csh = shaders_menu.addAction(f"Custom: {Path(c_path).name}")
+                act_csh.setCheckable(True)
+                act_csh.setChecked(c_path in active_custom_shaders)
+                act_csh.setToolTip(c_path)
+                custom_shader_actions[act_csh] = c_path
+        shaders_menu.addSeparator()
+        act_import_shader = shaders_menu.addAction("Import Custom .glsl Shader...")
         act_clear_shaders = shaders_menu.addAction("Clear All Shaders")
-        act_clear_shaders.setEnabled(bool(active_shaders))
+        act_clear_shaders.setEnabled(total_active_shaders > 0)
 
         # Playback submenu
         playback_menu = menu.addMenu("Playback")
@@ -2292,6 +2319,10 @@ class MpvRenderView(QOpenGLWidget):
             self.waveform_toggle_requested.emit()
         elif chosen in shader_actions:
             self.shader_toggled.emit(shader_actions[chosen])
+        elif chosen in custom_shader_actions:
+            self.custom_shader_toggled.emit(custom_shader_actions[chosen])
+        elif chosen is act_import_shader:
+            self.custom_shader_import_requested.emit()
         elif chosen is act_clear_shaders:
             self.shaders_clear_requested.emit()
         elif chosen is act_burn:
@@ -3661,6 +3692,16 @@ class SrtMpvPlayer(QMainWindow):
         self._active_shaders: set[str] = {
             str(s) for s in (raw_shaders or []) if str(s) in SHADER_PRESET_MAP
         }
+        raw_custom = self.settings.value("custom_shaders", [])
+        if isinstance(raw_custom, str):
+            raw_custom = [s for s in raw_custom.split("\n") if s]
+        self._custom_shaders: list[str] = [str(s) for s in (raw_custom or []) if Path(str(s)).is_file()]
+        raw_active_custom = self.settings.value("active_custom_shaders", [])
+        if isinstance(raw_active_custom, str):
+            raw_active_custom = [s for s in raw_active_custom.split("\n") if s]
+        self._active_custom_shaders: set[str] = {
+            str(s) for s in (raw_active_custom or []) if str(s) in self._custom_shaders
+        }
         self._keep_above_active: bool = False
         self._embedded_sub_active: bool = False
         self._closing: bool = False
@@ -3695,8 +3736,8 @@ class SrtMpvPlayer(QMainWindow):
             speed=self._playback_rate,
             log_handler=_mpv_log,
         )
-        if self._active_shaders:
-            apply_shaders_to_mpv(self.mpv, self._active_shaders)
+        if self._active_shaders or self._active_custom_shaders:
+            apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
         self._bind_mpv_observers()
 
         self._build_ui()
@@ -4099,6 +4140,8 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.speed_set_requested.connect(self.set_playback_rate)
         self.render_view.zoom_set_requested.connect(self.set_video_zoom)
         self.render_view.shader_toggled.connect(self.toggle_shader)
+        self.render_view.custom_shader_toggled.connect(self.toggle_custom_shader)
+        self.render_view.custom_shader_import_requested.connect(self.import_custom_shader)
         self.render_view.shaders_clear_requested.connect(self.clear_shaders)
         self.render_view.play_pause_requested.connect(self.toggle_play)
         self.render_view.subtitles_toggle_requested.connect(self.toggle_subtitles)
@@ -4318,6 +4361,8 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("show_waveform", self._show_waveform)
         self.settings.setValue("show_status_bar", self._show_status_bar)
         self.settings.setValue("active_shaders", sorted(self._active_shaders))
+        self.settings.setValue("custom_shaders", self._custom_shaders)
+        self.settings.setValue("active_custom_shaders", sorted(self._active_custom_shaders))
         self.settings.setValue("burn_subs_screenshot", self._burn_subs_screenshot)
         self.settings.setValue("copy_screenshot_clipboard", self._copy_screenshot_clipboard)
         self.settings.setValue("strip_png_metadata", self._strip_png_metadata)
@@ -5637,19 +5682,64 @@ class SrtMpvPlayer(QMainWindow):
             self._active_shaders.remove(shader_id)
             state_str = "OFF"
         else:
+            if shader_id in MUTUALLY_EXCLUSIVE_SCALERS:
+                self._active_shaders.difference_update(MUTUALLY_EXCLUSIVE_SCALERS)
             self._active_shaders.add(shader_id)
             state_str = "ON"
         self.settings.setValue("active_shaders", sorted(self._active_shaders))
-        apply_shaders_to_mpv(self.mpv, self._active_shaders)
+        apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
         self.render_view.update()
         self._show_hud(f"Shader: {preset.label} {state_str}")
 
+    def toggle_custom_shader(self, shader_path: str) -> None:
+        if shader_path in self._active_custom_shaders:
+            self._active_custom_shaders.remove(shader_path)
+            state_str = "OFF"
+        else:
+            if not Path(shader_path).is_file():
+                self._show_hud(f"Shader not found: {Path(shader_path).name}")
+                return
+            self._active_custom_shaders.add(shader_path)
+            state_str = "ON"
+        self.settings.setValue("active_custom_shaders", sorted(self._active_custom_shaders))
+        apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
+        self.render_view.update()
+        self._show_hud(f"Shader: {Path(shader_path).name} {state_str}")
+
+    def import_custom_shader(self) -> None:
+        paths, _ = QFileDialog.getOpenFileNames(
+            self,
+            "Import mpv GLSL Shader(s)",
+            str(Path.home()),
+            "mpv GLSL Shaders (*.glsl *.hook);;All Files (*)",
+        )
+        if not paths:
+            return
+        added: list[str] = []
+        for raw in paths:
+            resolved = str(Path(raw).resolve())
+            if not Path(resolved).is_file():
+                continue
+            if resolved not in self._custom_shaders:
+                self._custom_shaders.append(resolved)
+            self._active_custom_shaders.add(resolved)
+            added.append(Path(resolved).name)
+        if not added:
+            return
+        self.settings.setValue("custom_shaders", self._custom_shaders)
+        self.settings.setValue("active_custom_shaders", sorted(self._active_custom_shaders))
+        apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
+        self.render_view.update()
+        self._show_hud(f"Shader imported: {', '.join(added)}")
+
     def clear_shaders(self) -> None:
-        if not self._active_shaders:
+        if not self._active_shaders and not self._active_custom_shaders:
             return
         self._active_shaders.clear()
+        self._active_custom_shaders.clear()
         self.settings.setValue("active_shaders", [])
-        apply_shaders_to_mpv(self.mpv, self._active_shaders)
+        self.settings.setValue("active_custom_shaders", [])
+        apply_shaders_to_mpv(self.mpv, self._active_shaders, self._active_custom_shaders)
         self.render_view.update()
         self._show_hud("Shaders: Cleared")
 

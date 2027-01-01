@@ -25,5 +25,23 @@ Bundled Windows Dependencies
    - PyOpenGL (BSD-style)
    - ONNX Runtime / DirectML (MIT)
 
+Bundled Community mpv GLSL Shaders (srt_mpv/glsl/)
+--------------------------------------------------
+1. FSRCNNX (FSRCNNX_x2_8-0-4-1.glsl)
+   - Author: igv (https://github.com/igv/FSRCNN-TensorFlow)
+   - License: GNU GPLv3
+
+2. KrigBilateral (KrigBilateral.glsl)
+   - Authors: Shiandow / igv (https://gist.github.com/igv/a015fc885d5c22e6891820ad89555637)
+   - License: GNU LGPLv3
+
+3. SSimDownscaler (SSimDownscaler.glsl)
+   - Author: igv (https://gist.github.com/igv/36508af3ffc84410fe39761d6969be10)
+   - License: GNU LGPLv3
+
+4. Anime4K v4 (Anime4K_Restore_CNN_M.glsl, Anime4K_Upscale_CNN_x2_M.glsl)
+   - Author: bloc97 (https://github.com/bloc97/Anime4K)
+   - License: MIT
+
 Full source code for srt-mpv-player is available at:
 https://github.com/cmorche/srt-mpv-player
