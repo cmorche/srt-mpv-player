@@ -17,6 +17,7 @@ import threading
 import time
 import urllib.request
 from collections import OrderedDict, deque
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -75,6 +76,7 @@ from PyQt6.QtCore import (
     QRect,
     QRectF,
     QSettings,
+    QSize,
     Qt,
     QThread,
     QTimer,
@@ -125,6 +127,7 @@ from PyQt6.QtWidgets import (
     QGroupBox,
     QHBoxLayout,
     QHeaderView,
+    QInputDialog,
     QKeySequenceEdit,
     QLabel,
     QLineEdit,
@@ -256,6 +259,35 @@ VIDEO_ZOOM_PRESETS = (50, 75, 100, 125, 150)
 MPRIS_SERVICE = "org.mpris.MediaPlayer2.srt_mpv_player"
 MPRIS_PATH = "/org/mpris/MediaPlayer2"
 
+def _natural_sort_key(name: str) -> list[tuple[int, int | str]]:
+    parts = re.split(r"(\d+)", name.lower())
+    return [(0, int(p)) if p.isdigit() else (1, p) for p in parts if p]
+
+
+def _parse_timestamp_ms(text: str) -> int | None:
+    s = text.strip()
+    if not s:
+        return None
+    parts = s.split(":")
+    try:
+        if len(parts) == 1:
+            sec = float(parts[0])
+            return max(0, int(round(sec * 1000))) if sec >= 0 else None
+        if len(parts) == 2:
+            mins = int(parts[0])
+            sec = float(parts[1])
+            return max(0, int(round((mins * 60.0 + sec) * 1000))) if mins >= 0 and sec >= 0 else None
+        if len(parts) == 3:
+            hrs = int(parts[0])
+            mins = int(parts[1])
+            sec = float(parts[2])
+            if hrs >= 0 and 0 <= mins < 60 and sec >= 0:
+                return max(0, int(round((hrs * 3600.0 + mins * 60.0 + sec) * 1000)))
+    except ValueError:
+        return None
+    return None
+
+
 DEFAULT_HOTKEYS: dict[str, str] = {
     "play_pause": "Space",
     "seek_back": "Left",
@@ -264,12 +296,20 @@ DEFAULT_HOTKEYS: dict[str, str] = {
     "frame_fwd": "Ctrl+Right",
     "prev_cue": "Alt+Left",
     "next_cue": "Alt+Right",
+    "prev_chapter": "Shift+Left",
+    "next_chapter": "Shift+Right",
+    "prev_file": "PgUp",
+    "next_file": "PgDown",
     "offset_back": "Z",
     "offset_fwd": "X",
     "toggle_subs": "V",
     "toggle_sidebar": "T",
     "toggle_mute": "M",
     "toggle_keep_top": "K",
+    "toggle_loop": "Ctrl+L",
+    "rotate_cw": "R",
+    "toggle_stats": "I",
+    "jump_to_time": "Ctrl+G",
     "reveal_file": "L",
     "screenshot": "S",
     "fullscreen": "F",
@@ -296,12 +336,20 @@ HOTKEY_LABELS: list[tuple[str, str]] = [
     ("frame_fwd", "Step Forward 1 Frame"),
     ("prev_cue", "Previous Subtitle Cue"),
     ("next_cue", "Next Subtitle Cue"),
+    ("prev_chapter", "Previous Chapter"),
+    ("next_chapter", "Next Chapter"),
+    ("prev_file", "Previous Media File in Folder"),
+    ("next_file", "Next Media File in Folder"),
     ("offset_back", "Subtitle Offset Earlier"),
     ("offset_fwd", "Subtitle Offset Later"),
     ("toggle_subs", "Show / Hide Subtitles"),
     ("toggle_sidebar", "Toggle Transcript Sidebar"),
     ("toggle_mute", "Mute / Unmute"),
     ("toggle_keep_top", "Keep on Top While Playing"),
+    ("toggle_loop", "Loop Current File"),
+    ("rotate_cw", "Rotate Video 90° CW"),
+    ("toggle_stats", "Toggle Media Stats Overlay"),
+    ("jump_to_time", "Jump to Timestamp"),
     ("reveal_file", "Open File Location (Select File)"),
     ("screenshot", "Save Screenshot"),
     ("fullscreen", "Toggle Fullscreen"),
@@ -1017,9 +1065,15 @@ class ClickSlider(QSlider):
         self._show_waveform: bool = True
         self._ab_a_ms: int | None = None
         self._ab_b_ms: int | None = None
+        self._chapters_ms: list[tuple[int, str]] = []
         self.setMouseTracking(True)
         self.setAcceptDrops(True)
         self.setFixedHeight(18)
+
+    def set_chapters(self, chapters: list[tuple[int, str]]) -> None:
+        if chapters != self._chapters_ms:
+            self._chapters_ms = list(chapters)
+            self.update()
 
     def set_ab_loop(self, a_ms: int | None, b_ms: int | None) -> None:
         if a_ms != self._ab_a_ms or b_ms != self._ab_b_ms:
@@ -1085,52 +1139,62 @@ class ClickSlider(QSlider):
 
         super().paintEvent(event)
 
-        if self._ab_a_ms is not None and span_val > 0 and groove.width() > 0:
-            ab_painter = QPainter(self)
-            try:
-                ab_painter.setPen(Qt.PenStyle.NoPen)
+        has_ab = self._ab_a_ms is not None and span_val > 0 and groove.width() > 0
+        has_ch = bool(self._chapters_ms) and span_val > 0 and groove.width() > 0
+        has_buf = self._buffer_value > self.minimum() and span_val > 0 and groove.width() > 0
+        if not (has_ab or has_ch or has_buf):
+            return
+
+        painter = QPainter(self)
+        try:
+            painter.setPen(Qt.PenStyle.NoPen)
+
+            if has_ch:
+                painter.setBrush(QColor(226, 232, 240, 170))
+                tick_top = groove.top() - 1
+                tick_h = groove.height() + 2
+                for ch_ms, _title in self._chapters_ms:
+                    if ch_ms <= 0:
+                        continue
+                    rc = max(0.0, min(1.0, (ch_ms - self.minimum()) / span_val))
+                    xc = groove.x() + int(round(rc * groove.width()))
+                    painter.drawRect(QRectF(xc - 0.75, tick_top, 1.5, tick_h))
+
+            if has_ab:
                 ra = max(0.0, min(1.0, (self._ab_a_ms - self.minimum()) / span_val))
                 xa = groove.x() + int(round(ra * groove.width()))
                 if self._ab_b_ms is not None and self._ab_b_ms > self._ab_a_ms:
                     rb = max(0.0, min(1.0, (self._ab_b_ms - self.minimum()) / span_val))
                     xb = groove.x() + int(round(rb * groove.width()))
-                    ab_painter.setBrush(QColor(245, 158, 11, 70))
-                    ab_painter.drawRect(QRectF(xa, groove.top() - 2, max(2, xb - xa), groove.height() + 4))
-                    ab_painter.setBrush(QColor(245, 158, 11, 235))
-                    ab_painter.drawRect(QRectF(xb - 1, groove.top() - 3, 2.0, groove.height() + 6))
-                ab_painter.setBrush(QColor(245, 158, 11, 235))
-                ab_painter.drawRect(QRectF(xa - 1, groove.top() - 3, 2.0, groove.height() + 6))
-            finally:
-                ab_painter.end()
+                    painter.setBrush(QColor(245, 158, 11, 70))
+                    painter.drawRect(QRectF(xa, groove.top() - 2, max(2, xb - xa), groove.height() + 4))
+                    painter.setBrush(QColor(245, 158, 11, 235))
+                    painter.drawRect(QRectF(xb - 1, groove.top() - 3, 2.0, groove.height() + 6))
+                painter.setBrush(QColor(245, 158, 11, 235))
+                painter.drawRect(QRectF(xa - 1, groove.top() - 3, 2.0, groove.height() + 6))
 
-        if self._buffer_value <= self.minimum() or span_val <= 0 or groove.width() <= 0:
-            return
+            if has_buf:
+                painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
+                ratio = max(0.0, min(1.0, (self._buffer_value - self.minimum()) / span_val))
+                buf_right = groove.x() + int(round(ratio * groove.width()))
 
-        ratio = max(0.0, min(1.0, (self._buffer_value - self.minimum()) / span_val))
-        buf_right = groove.x() + int(round(ratio * groove.width()))
+                fill_left = max(groove.x(), handle.right() + 1)
+                if buf_right > fill_left:
+                    bar_h = max(3, groove.height())
+                    bar_y = groove.center().y() - bar_h // 2
+                    painter.setBrush(QColor(59, 130, 246, 110))
+                    painter.drawRoundedRect(
+                        QRectF(fill_left, bar_y, buf_right - fill_left, bar_h), 2.0, 2.0
+                    )
 
-        painter = QPainter(self)
-        try:
-            painter.setRenderHint(QPainter.RenderHint.Antialiasing, True)
-            painter.setPen(Qt.PenStyle.NoPen)
+                line_y = min(self.height() - 2, groove.bottom() + 2)
+                if line_y >= 0:
+                    painter.setBrush(QColor(96, 165, 250, 200))
+                    painter.drawRect(QRectF(groove.x(), line_y, max(0, buf_right - groove.x()), 2.0))
 
-            fill_left = max(groove.x(), handle.right() + 1)
-            if buf_right > fill_left:
-                bar_h = max(3, groove.height())
-                bar_y = groove.center().y() - bar_h // 2
-                painter.setBrush(QColor(59, 130, 246, 110))
-                painter.drawRoundedRect(
-                    QRectF(fill_left, bar_y, buf_right - fill_left, bar_h), 2.0, 2.0
-                )
-
-            line_y = min(self.height() - 2, groove.bottom() + 2)
-            if line_y >= 0:
-                painter.setBrush(QColor(96, 165, 250, 200))
-                painter.drawRect(QRectF(groove.x(), line_y, max(0, buf_right - groove.x()), 2.0))
-
-            if 0.0 < ratio < 1.0 and not (handle.left() - 1 <= buf_right <= handle.right() + 1):
-                painter.setBrush(QColor(147, 197, 253, 230))
-                painter.drawRect(QRectF(buf_right - 1, groove.top() - 2, 2.0, groove.height() + 4))
+                if 0.0 < ratio < 1.0 and not (handle.left() - 1 <= buf_right <= handle.right() + 1):
+                    painter.setBrush(QColor(147, 197, 253, 230))
+                    painter.drawRect(QRectF(buf_right - 1, groove.top() - 2, 2.0, groove.height() + 4))
         finally:
             painter.end()
 
@@ -1312,6 +1376,9 @@ class SubtitleOverlay(QWidget):
         self._sbs_active: bool = False
         self._sbs_depth_px: int = 12
         self._hibernated_frame: QPixmap | None = None
+        self._hibernated_scaled_size: QSize | None = None
+        self._hibernated_scaled_pm: QPixmap | None = None
+        self._stats_text: str = ""
         self.sbs_hud = SbsCanvasHud()
 
     def paintEvent(self, _event: QPaintEvent) -> None:
@@ -1324,11 +1391,15 @@ class SubtitleOverlay(QWidget):
 
             if self._hibernated_frame is not None and not self._hibernated_frame.isNull():
                 painter.fillRect(rect, QColor("#000000"))
-                scaled = self._hibernated_frame.scaled(
-                    self.size(),
-                    Qt.AspectRatioMode.KeepAspectRatio,
-                    Qt.TransformationMode.SmoothTransformation,
-                )
+                cur_sz = self.size()
+                if self._hibernated_scaled_pm is None or self._hibernated_scaled_size != cur_sz:
+                    self._hibernated_scaled_pm = self._hibernated_frame.scaled(
+                        cur_sz,
+                        Qt.AspectRatioMode.KeepAspectRatio,
+                        Qt.TransformationMode.SmoothTransformation,
+                    )
+                    self._hibernated_scaled_size = cur_sz
+                scaled = self._hibernated_scaled_pm
                 px = (self.width() - scaled.width()) // 2
                 py = (self.height() - scaled.height()) // 2
                 painter.drawPixmap(px, py, scaled)
@@ -1399,6 +1470,28 @@ class SubtitleOverlay(QWidget):
                     text_rect = rect.adjusted(margin_x, 16, -margin_x, -16)
                     painter.setPen(QColor("#666666") if self._placeholder else QColor("#f5f5f5"))
                     painter.drawText(text_rect, flags, self._subtitle)
+
+            if self._stats_text and not self._sbs_active:
+                st_font = QFont("monospace")
+                st_font.setStyleHint(QFont.StyleHint.Monospace)
+                st_font.setPixelSize(11)
+                painter.setFont(st_font)
+                st_flags = Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop
+                max_st_w = max(200, int(self.width() * 0.72))
+                st_bounds = painter.fontMetrics().boundingRect(
+                    QRect(0, 0, max_st_w, self.height()), st_flags, self._stats_text
+                )
+                st_rect = QRectF(
+                    12.0,
+                    12.0,
+                    min(self.width() - 24.0, st_bounds.width() + 20.0),
+                    min(self.height() - 24.0, st_bounds.height() + 16.0),
+                )
+                painter.setPen(QPen(QColor(148, 163, 184, 90), 1.0))
+                painter.setBrush(QColor(10, 14, 20, 212))
+                painter.drawRoundedRect(st_rect, 6.0, 6.0)
+                painter.setPen(QColor("#e2e8f0"))
+                painter.drawText(st_rect.adjusted(10.0, 8.0, -10.0, -8.0), st_flags, self._stats_text)
 
             if self._hud_text:
                 hud_font = QFont(self.font())
@@ -1511,6 +1604,15 @@ class MpvRenderView(QOpenGLWidget):
     custom_shader_toggled = pyqtSignal(str)
     custom_shader_import_requested = pyqtSignal()
     shaders_clear_requested = pyqtSignal()
+    sibling_file_requested = pyqtSignal(int)
+    chapter_selected = pyqtSignal(int)
+    chapter_step_requested = pyqtSignal(int)
+    rotate_requested = pyqtSignal(int)
+    flip_toggle_requested = pyqtSignal()
+    transform_reset_requested = pyqtSignal()
+    loop_file_toggle_requested = pyqtSignal()
+    jump_to_time_requested = pyqtSignal()
+    stats_toggle_requested = pyqtSignal()
 
     def __init__(self, player: mpv.MPV, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -1592,7 +1694,8 @@ class MpvRenderView(QOpenGLWidget):
                 self._mpv_ctx.update()
             except Exception:
                 pass
-        self.update()
+        if not self.window().isMinimized():
+            self.update()
 
     def _on_frame_swapped(self) -> None:
         if self._mpv_ctx is not None and hasattr(self._mpv_ctx, "report_swap"):
@@ -1641,8 +1744,15 @@ class MpvRenderView(QOpenGLWidget):
 
     def set_hibernated_frame(self, pm: QPixmap | None) -> None:
         self.overlay._hibernated_frame = pm
+        self.overlay._hibernated_scaled_size = None
+        self.overlay._hibernated_scaled_pm = None
         self.overlay.update()
         self.update()
+
+    def set_stats_text(self, text: str) -> None:
+        if text != self.overlay._stats_text:
+            self.overlay._stats_text = text
+            self.overlay.update()
 
     def has_video(self) -> bool:
         return self.overlay._has_video
@@ -2104,6 +2214,10 @@ class MpvRenderView(QOpenGLWidget):
         act_status_bar = view_menu.addAction("Show Status Bar")
         act_status_bar.setCheckable(True)
         act_status_bar.setChecked(bool(getattr(win, "_show_status_bar", True)))
+        stats_key = win._hotkey_label("toggle_stats") if hasattr(win, "_hotkey_label") else "I"
+        act_stats = view_menu.addAction(f"Media Stats Overlay ({stats_key})")
+        act_stats.setCheckable(True)
+        act_stats.setChecked(bool(getattr(win, "_show_stats_overlay", False)))
         act_wave = view_menu.addAction("Audio Waveform Background")
         act_wave.setCheckable(True)
         act_wave.setChecked(bool(getattr(win, "_show_waveform", True)))
@@ -2117,6 +2231,16 @@ class MpvRenderView(QOpenGLWidget):
             act_z.setCheckable(True)
             act_z.setChecked(cur_zoom == pct)
             zoom_preset_actions[act_z] = pct
+        transform_menu = view_menu.addMenu("Transform")
+        transform_menu.setEnabled(self.has_video())
+        rot_key = win._hotkey_label("rotate_cw") if hasattr(win, "_hotkey_label") else "R"
+        act_rot_cw = transform_menu.addAction(f"Rotate 90° CW ({rot_key})")
+        act_rot_ccw = transform_menu.addAction("Rotate 90° CCW")
+        act_flip_h = transform_menu.addAction("Flip Horizontal")
+        act_flip_h.setCheckable(True)
+        act_flip_h.setChecked(bool(getattr(win, "_video_hflip", False)))
+        transform_menu.addSeparator()
+        act_reset_transform = transform_menu.addAction("Reset Transform")
         active_shaders = set(getattr(win, "_active_shaders", set()))
         custom_shaders = list(getattr(win, "_custom_shaders", []))
         active_custom_shaders = set(getattr(win, "_active_custom_shaders", set()))
@@ -2156,6 +2280,42 @@ class MpvRenderView(QOpenGLWidget):
 
         # Playback submenu
         playback_menu = menu.addMenu("Playback")
+        prev_f_key = win._hotkey_label("prev_file") if hasattr(win, "_hotkey_label") else "PgUp"
+        next_f_key = win._hotkey_label("next_file") if hasattr(win, "_hotkey_label") else "PgDown"
+        act_prev_file = playback_menu.addAction(f"Previous File in Folder ({prev_f_key})")
+        act_next_file = playback_menu.addAction(f"Next File in Folder ({next_f_key})")
+        has_media = getattr(win, "current_media", None) is not None
+        act_prev_file.setEnabled(has_media)
+        act_next_file.setEnabled(has_media)
+        jump_key = win._hotkey_label("jump_to_time") if hasattr(win, "_hotkey_label") else "Ctrl+G"
+        act_jump_time = playback_menu.addAction(f"Jump to Time... ({jump_key})")
+        act_jump_time.setEnabled(has_media)
+        loop_key = win._hotkey_label("toggle_loop") if hasattr(win, "_hotkey_label") else "Ctrl+L"
+        act_loop_file = playback_menu.addAction(f"Loop Current File ({loop_key})")
+        act_loop_file.setCheckable(True)
+        act_loop_file.setChecked(bool(getattr(win, "_loop_file", False)))
+        playback_menu.addSeparator()
+        chapters = list(getattr(win, "_chapters", []))
+        chapter_actions: dict = {}
+        act_prev_chap = None
+        act_next_chap = None
+        if chapters:
+            chap_menu = playback_menu.addMenu(f"Chapters ({len(chapters)})")
+            pc_key = win._hotkey_label("prev_chapter") if hasattr(win, "_hotkey_label") else "Shift+Left"
+            nc_key = win._hotkey_label("next_chapter") if hasattr(win, "_hotkey_label") else "Shift+Right"
+            act_prev_chap = chap_menu.addAction(f"Previous Chapter ({pc_key})")
+            act_next_chap = chap_menu.addAction(f"Next Chapter ({nc_key})")
+            chap_menu.addSeparator()
+            cur_pos_ms = win.current_pos_ms() if hasattr(win, "current_pos_ms") else 0
+            cur_chap_idx = 0
+            for ci, (cms, _) in enumerate(chapters):
+                if cur_pos_ms >= cms:
+                    cur_chap_idx = ci
+            for ci, (cms, ctitle) in enumerate(chapters):
+                act_c = chap_menu.addAction(f"{fmt_time(cms)}  {ctitle}")
+                act_c.setCheckable(True)
+                act_c.setChecked(ci == cur_chap_idx)
+                chapter_actions[act_c] = ci
         speed_menu = playback_menu.addMenu("Speed")
         up_key = win._hotkey_label("speed_up") if hasattr(win, "_hotkey_label") else "]"
         dn_key = win._hotkey_label("speed_down") if hasattr(win, "_hotkey_label") else "["
@@ -2305,6 +2465,30 @@ class MpvRenderView(QOpenGLWidget):
             self.transcript_toggle_requested.emit()
         elif chosen is act_status_bar:
             self.status_bar_toggle_requested.emit()
+        elif chosen is act_stats:
+            self.stats_toggle_requested.emit()
+        elif chosen is act_rot_cw:
+            self.rotate_requested.emit(90)
+        elif chosen is act_rot_ccw:
+            self.rotate_requested.emit(-90)
+        elif chosen is act_flip_h:
+            self.flip_toggle_requested.emit()
+        elif chosen is act_reset_transform:
+            self.transform_reset_requested.emit()
+        elif chosen is act_prev_file:
+            self.sibling_file_requested.emit(-1)
+        elif chosen is act_next_file:
+            self.sibling_file_requested.emit(1)
+        elif chosen is act_jump_time:
+            self.jump_to_time_requested.emit()
+        elif chosen is act_loop_file:
+            self.loop_file_toggle_requested.emit()
+        elif act_prev_chap is not None and chosen is act_prev_chap:
+            self.chapter_step_requested.emit(-1)
+        elif act_next_chap is not None and chosen is act_next_chap:
+            self.chapter_step_requested.emit(1)
+        elif chosen in chapter_actions:
+            self.chapter_selected.emit(chapter_actions[chosen])
         elif chosen is act_retrans:
             self.transcribe_requested.emit()
         elif act_cancel_queue is not None and chosen is act_cancel_queue:
@@ -3174,6 +3358,8 @@ class SettingsDialog(QDialog):
         self.chk_fit_window.setChecked(bool(cfg.get("fit_window_to_video", True)))
         self.chk_reuse_instance = QCheckBox("Reuse existing window when opening files from file manager")
         self.chk_reuse_instance.setChecked(bool(cfg.get("reuse_existing_instance", False)))
+        self.chk_resume_playback = QCheckBox("Remember playback position (resume where you left off)")
+        self.chk_resume_playback.setChecked(bool(cfg.get("resume_playback", True)))
         self.chk_keep_top = QCheckBox("Keep window on top while playing")
         self.chk_keep_top.setChecked(bool(cfg["keep_on_top_playing"]))
         self.chk_waveform = QCheckBox("Show audio waveform background (audio-only files)")
@@ -3191,6 +3377,7 @@ class SettingsDialog(QDialog):
         for chk in (
             self.chk_fit_window,
             self.chk_reuse_instance,
+            self.chk_resume_playback,
             self.chk_keep_top,
             self.chk_waveform,
             self.chk_burn_subs,
@@ -3449,6 +3636,7 @@ class SettingsDialog(QDialog):
         self.chk_fit_window.setChecked(True)
         self.recent_files_spin.setValue(10)
         self.chk_reuse_instance.setChecked(False)
+        self.chk_resume_playback.setChecked(True)
         self.chk_keep_top.setChecked(True)
         self.chk_auto_transcribe.setChecked(True)
         self.chk_waveform.setChecked(True)
@@ -3486,6 +3674,7 @@ class SettingsDialog(QDialog):
             "fit_window_to_video": self.chk_fit_window.isChecked(),
             "recent_files_limit": int(self.recent_files_spin.value()),
             "reuse_existing_instance": self.chk_reuse_instance.isChecked(),
+            "resume_playback": self.chk_resume_playback.isChecked(),
             "auto_transcribe": self.chk_auto_transcribe.isChecked(),
             "keep_on_top_playing": self.chk_keep_top.isChecked(),
             "show_waveform": self.chk_waveform.isChecked(),
@@ -3644,6 +3833,14 @@ class SrtMpvPlayer(QMainWindow):
         self._hibernated: bool = False
         self._hibernated_pos_ms: int = 0
         self._waking_from_hibernate: bool = False
+        self._cached_pos_ms: int = 0
+        self._pos_cache_valid: bool = False
+        self._chapters: list[tuple[int, str]] = []
+        self._video_rotate_deg: int = 0
+        self._video_hflip: bool = False
+        self._loop_file: bool = False
+        self._show_stats_overlay: bool = False
+        self._resume_playback: bool = self.settings.value("resume_playback", True, type=bool)
 
         self.current_media: Path | None = None
         self._srt_path: Path | None = None
@@ -3747,6 +3944,45 @@ class SrtMpvPlayer(QMainWindow):
             self._apply_minimal_view()
         self._bind_signals()
         self._bind_shortcuts()
+        self._hotkey_actions: dict[str, Callable[[], None]] = {
+            "play_pause": self.toggle_play,
+            "seek_back": lambda: self.seek_relative(-self._seek_step_sec * 1000),
+            "seek_fwd": lambda: self.seek_relative(self._seek_step_sec * 1000),
+            "frame_back": lambda: self.step_frame(forward=False),
+            "frame_fwd": lambda: self.step_frame(forward=True),
+            "prev_cue": lambda: self.jump_cue(-1),
+            "next_cue": lambda: self.jump_cue(1),
+            "prev_chapter": lambda: self.jump_chapter(-1),
+            "next_chapter": lambda: self.jump_chapter(1),
+            "prev_file": lambda: self.open_sibling_media(-1),
+            "next_file": lambda: self.open_sibling_media(1),
+            "offset_back": lambda: self.adjust_offset(-self._offset_step_ms),
+            "offset_fwd": lambda: self.adjust_offset(self._offset_step_ms),
+            "toggle_subs": self.toggle_subtitles,
+            "toggle_sidebar": lambda: self.btn_transcript.setChecked(not self.btn_transcript.isChecked()),
+            "toggle_mute": self.toggle_mute,
+            "toggle_keep_top": self.toggle_keep_on_top,
+            "toggle_loop": self.toggle_loop_file,
+            "rotate_cw": lambda: self.rotate_video(90),
+            "toggle_stats": self.toggle_stats_overlay,
+            "jump_to_time": self.open_jump_to_time_dialog,
+            "reveal_file": self.reveal_current_file,
+            "screenshot": self.save_screenshot,
+            "fullscreen": self.toggle_fullscreen,
+            "fs_controls": self._toggle_fs_controls,
+            "minimal_view": self.toggle_minimal_view,
+            "speed_down": lambda: self._step_playback_rate(-1),
+            "speed_up": lambda: self._step_playback_rate(1),
+            "font_up": lambda: self._adjust_font_size(2),
+            "font_down": lambda: self._adjust_font_size(-2),
+            "open_file": self._open_dialog,
+            "filter_transcript": self._focus_transcript_filter,
+            "copy_subtitle": self._copy_active_subtitle,
+            "edit_cue": self._edit_current_cue,
+            "undo_edit": self._undo_inline_edit,
+            "redo_edit": self._redo_inline_edit,
+            "open_settings": self.open_settings_dialog,
+        }
 
         self._mpris = MprisBridge(self) if HAS_QT_DBUS else None
 
@@ -3813,7 +4049,17 @@ class SrtMpvPlayer(QMainWindow):
         self._aspect_resize_timer.setInterval(100)
         self._aspect_resize_timer.timeout.connect(self._snap_window_to_video_aspect)
 
+        self._stats_timer = QTimer(self)
+        self._stats_timer.setInterval(500)
+        self._stats_timer.timeout.connect(self._refresh_stats_overlay)
+
     def _bind_mpv_observers(self) -> None:
+        @self.mpv.property_observer("time-pos")
+        def _on_time_pos(_name, value) -> None:
+            if not self._closing and value is not None:
+                self._cached_pos_ms = max(0, int(round(value * 1000)))
+                self._pos_cache_valid = True
+
         @self.mpv.property_observer("duration")
         def _on_dur(_name, value) -> None:
             if not self._closing:
@@ -4143,6 +4389,15 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.custom_shader_toggled.connect(self.toggle_custom_shader)
         self.render_view.custom_shader_import_requested.connect(self.import_custom_shader)
         self.render_view.shaders_clear_requested.connect(self.clear_shaders)
+        self.render_view.sibling_file_requested.connect(self.open_sibling_media)
+        self.render_view.chapter_selected.connect(self.seek_to_chapter)
+        self.render_view.chapter_step_requested.connect(self.jump_chapter)
+        self.render_view.rotate_requested.connect(self.rotate_video)
+        self.render_view.flip_toggle_requested.connect(self.toggle_video_flip)
+        self.render_view.transform_reset_requested.connect(self.reset_video_transform)
+        self.render_view.loop_file_toggle_requested.connect(self.toggle_loop_file)
+        self.render_view.jump_to_time_requested.connect(self.open_jump_to_time_dialog)
+        self.render_view.stats_toggle_requested.connect(self.toggle_stats_overlay)
         self.render_view.play_pause_requested.connect(self.toggle_play)
         self.render_view.subtitles_toggle_requested.connect(self.toggle_subtitles)
         self.render_view.font_step_requested.connect(self._adjust_font_size)
@@ -4234,6 +4489,7 @@ class SrtMpvPlayer(QMainWindow):
             "fit_window_to_video": self._fit_window_to_video,
             "recent_files_limit": self._recent_files_limit,
             "reuse_existing_instance": self._reuse_existing_instance,
+            "resume_playback": self._resume_playback,
             "auto_transcribe": self._auto_transcribe,
             "keep_on_top_playing": self._keep_on_top_playing,
             "show_waveform": self._show_waveform,
@@ -4287,6 +4543,7 @@ class SrtMpvPlayer(QMainWindow):
         else:
             self._recent_files = self._recent_files[: self._recent_files_limit]
         self._reuse_existing_instance = bool(cfg.get("reuse_existing_instance", False))
+        self._resume_playback = bool(cfg.get("resume_playback", True))
         self._auto_transcribe = bool(cfg.get("auto_transcribe", True))
         self._update_sbs_state()
         self._keep_on_top_playing = bool(cfg["keep_on_top_playing"])
@@ -4355,6 +4612,7 @@ class SrtMpvPlayer(QMainWindow):
         self.settings.setValue("recent_files_limit", self._recent_files_limit)
         self.settings.setValue("recent_files", self._recent_files)
         self.settings.setValue("reuse_existing_instance", self._reuse_existing_instance)
+        self.settings.setValue("resume_playback", self._resume_playback)
         self.settings.setValue("minimal_view", self._minimal_view)
         self.settings.setValue("auto_transcribe", self._auto_transcribe)
         self.settings.setValue("keep_on_top_playing", self._keep_on_top_playing)
@@ -4836,6 +5094,7 @@ class SrtMpvPlayer(QMainWindow):
         self.render_view.set_has_video(has_vid)
 
         self._refresh_media_spec()
+        self._refresh_chapters()
         if has_vid:
             self._clear_waveform()
             self._poll_hwdec()
@@ -4904,8 +5163,15 @@ class SrtMpvPlayer(QMainWindow):
 
     def _hover_preview_for_ms(self, pos_ms: int) -> str:
         stamp = fmt_time(pos_ms)
+        chap_title = ""
+        for cms, title in self._chapters:
+            if pos_ms >= cms:
+                chap_title = title
+            else:
+                break
+        header = f"{stamp}  •  {chap_title}" if chap_title else stamp
         if not self.cues:
-            return stamp
+            return header
         t = pos_ms + self.sub_offset_ms
         idx = bisect.bisect_right(self.cue_starts, t) - 1
         while idx >= 0 and (t - self.cues[idx].start_ms) <= self.max_cue_dur:
@@ -4913,9 +5179,9 @@ class SrtMpvPlayer(QMainWindow):
                 line = " ".join(self.cues[idx].text.splitlines())
                 if len(line) > 72:
                     line = line[:69] + "..."
-                return f"{stamp} — {line}"
+                return f"{header} — {line}"
             idx -= 1
-        return stamp
+        return header
 
     def _copy_active_subtitle(self) -> None:
         if self.inline_editor.isVisible():
@@ -4994,11 +5260,13 @@ class SrtMpvPlayer(QMainWindow):
         if announce:
             self._show_hud("Loop: OFF")
 
-    def current_pos_ms(self) -> int:
+    def current_pos_ms(self, *, exact: bool = False) -> int:
         if self._closing:
             return 0
         if self._hibernated:
             return self._hibernated_pos_ms
+        if not exact and self._pos_cache_valid:
+            return self._cached_pos_ms
         try:
             pos = self.mpv.time_pos
         except mpv.ShutdownError:
@@ -5084,7 +5352,7 @@ class SrtMpvPlayer(QMainWindow):
             or self._wave_worker is not None
         ):
             return
-        self._hibernated_pos_ms = self.current_pos_ms()
+        self._hibernated_pos_ms = self.current_pos_ms(exact=True)
         if self.render_view.has_video() and self.render_view.is_gl_ready():
             try:
                 img = self.render_view.grabFramebuffer()
@@ -5661,6 +5929,245 @@ class SrtMpvPlayer(QMainWindow):
             self._schedule_aspect_snap()
         self._show_hud("Status Bar: ON" if self._show_status_bar else "Status Bar: OFF")
 
+    def toggle_stats_overlay(self) -> None:
+        self._show_stats_overlay = not self._show_stats_overlay
+        if self._show_stats_overlay:
+            self._refresh_stats_overlay()
+            self._stats_timer.start()
+        else:
+            self._stats_timer.stop()
+            self.render_view.set_stats_text("")
+
+    def _refresh_stats_overlay(self) -> None:
+        if self._closing or not self._show_stats_overlay:
+            return
+        if self.current_media is None:
+            self.render_view.set_stats_text("No media loaded")
+            return
+        lines: list[str] = [f"File: {self.current_media.name}"]
+        if self._hibernated:
+            lines.append(f"State: Hibernated @ {fmt_time(self._hibernated_pos_ms)}")
+        else:
+            try:
+                vp = self.mpv.video_params or {}
+                vcodec = str(getattr(self.mpv, "video_codec", None) or "").strip()
+                w = vp.get("w")
+                h = vp.get("h")
+                pix = vp.get("pixelformat") or vp.get("hw-pixelformat") or ""
+                if w and h:
+                    v_line = f"Video: {w}x{h}"
+                    if vcodec:
+                        v_line += f"  [{vcodec}]"
+                    if pix:
+                        v_line += f"  {pix}"
+                    lines.append(v_line)
+                hw = self._hwdec_active or "sw"
+                fps = getattr(self.mpv, "estimated_vf_fps", None) or getattr(self.mpv, "container_fps", None)
+                drops = getattr(self.mpv, "frame_drop_count", None)
+                vbr = getattr(self.mpv, "video_bitrate", None)
+                perf_parts = [f"hwdec: {hw}"]
+                if fps:
+                    perf_parts.append(f"fps: {float(fps):.2f}")
+                if drops is not None:
+                    perf_parts.append(f"dropped: {int(drops)}")
+                if vbr:
+                    perf_parts.append(f"{float(vbr) / 1e6:.2f} Mbps")
+                lines.append("Render: " + "  |  ".join(perf_parts))
+                acodec = str(getattr(self.mpv, "audio_codec_name", None) or "").strip()
+                ap = self.mpv.audio_params or {}
+                if acodec or ap:
+                    sr = ap.get("samplerate")
+                    ch = ap.get("channel-count")
+                    a_parts = [p for p in (acodec, f"{sr} Hz" if sr else "", f"{ch}ch" if ch else "") if p]
+                    lines.append("Audio: " + "  ".join(a_parts))
+            except Exception:
+                pass
+        shader_cnt = len(self._active_shaders) + len(self._active_custom_shaders)
+        if shader_cnt:
+            lines.append(f"Shaders: {shader_cnt} active")
+        if self._video_rotate_deg or self._video_hflip:
+            t_parts = []
+            if self._video_rotate_deg:
+                t_parts.append(f"rot {self._video_rotate_deg}°")
+            if self._video_hflip:
+                t_parts.append("hflip")
+            lines.append("Transform: " + ", ".join(t_parts))
+        if sys.platform.startswith("linux"):
+            try:
+                pages = int(Path("/proc/self/statm").read_text().split()[1])
+                rss_mb = (pages * os.sysconf("SC_PAGE_SIZE")) / (1024 * 1024)
+                lines.append(f"Process RSS: {rss_mb:.1f} MiB")
+            except Exception:
+                pass
+        self.render_view.set_stats_text("\n".join(lines))
+
+    def _refresh_chapters(self) -> None:
+        chapters: list[tuple[int, str]] = []
+        try:
+            raw = self.mpv.chapter_list or []
+            for i, ch in enumerate(raw):
+                t_sec = float(ch.get("time", 0.0) or 0.0)
+                title = str(ch.get("title") or f"Chapter {i + 1}").strip()
+                chapters.append((max(0, int(round(t_sec * 1000))), title))
+        except Exception:
+            chapters = []
+        self._chapters = chapters
+        self.seek_slider.set_chapters(chapters)
+
+    def seek_to_chapter(self, index: int) -> None:
+        if not (0 <= index < len(self._chapters)):
+            return
+        cms, title = self._chapters[index]
+        self.seek_to(cms)
+        self._show_hud(f"Chapter {index + 1}/{len(self._chapters)}: {title}")
+
+    def jump_chapter(self, delta: int) -> None:
+        if not self._chapters:
+            self._show_hud("No chapters in file")
+            return
+        pos = self.current_pos_ms()
+        cur_idx = 0
+        for i, (cms, _) in enumerate(self._chapters):
+            if pos >= cms:
+                cur_idx = i
+            else:
+                break
+        if delta < 0 and (pos - self._chapters[cur_idx][0]) > 2500:
+            target_idx = cur_idx
+        else:
+            target_idx = max(0, min(len(self._chapters) - 1, cur_idx + delta))
+        self.seek_to_chapter(target_idx)
+
+    def open_sibling_media(self, delta: int) -> None:
+        if self.current_media is None:
+            return
+        parent = self.current_media.parent
+        try:
+            siblings = sorted(
+                (p for p in parent.iterdir() if p.is_file() and p.suffix.lower() in MEDIA_EXTS),
+                key=lambda p: _natural_sort_key(p.name),
+            )
+        except OSError:
+            return
+        if len(siblings) <= 1:
+            self._show_hud("No other media files in folder")
+            return
+        cur_res = self.current_media.resolve()
+        try:
+            idx = next(i for i, p in enumerate(siblings) if p.resolve() == cur_res)
+        except StopIteration:
+            idx = 0
+        next_idx = (idx + delta) % len(siblings)
+        target = siblings[next_idx]
+        self.load_media(target)
+        self._show_hud(f"[{next_idx + 1}/{len(siblings)}] {target.name}")
+
+    def rotate_video(self, delta_deg: int) -> None:
+        if not self.render_view.has_video():
+            return
+        if self._hibernated:
+            self._wake_from_hibernate(play=False)
+        self._video_rotate_deg = (self._video_rotate_deg + delta_deg) % 360
+        try:
+            self.mpv.video_rotate = self._video_rotate_deg
+        except Exception:
+            pass
+        if self._fit_window_to_video and not self.isFullScreen():
+            def _resnap() -> None:
+                self._update_video_aspect_ratio()
+                self._fit_window_to_current_video()
+
+            QTimer.singleShot(60, _resnap)
+        self._show_hud(f"Rotate: {self._video_rotate_deg}°")
+
+    def toggle_video_flip(self) -> None:
+        if not self.render_view.has_video():
+            return
+        if self._hibernated:
+            self._wake_from_hibernate(play=False)
+        try:
+            self.mpv.command("vf", "toggle", "hflip")
+            self._video_hflip = not self._video_hflip
+            self._show_hud("Flip Horizontal: ON" if self._video_hflip else "Flip Horizontal: OFF")
+        except Exception as exc:
+            self._show_hud(f"Flip failed: {exc}")
+
+    def reset_video_transform(self) -> None:
+        if not self.render_view.has_video():
+            return
+        self._video_rotate_deg = 0
+        try:
+            self.mpv.video_rotate = 0
+        except Exception:
+            pass
+        if self._video_hflip:
+            try:
+                self.mpv.command("vf", "remove", "hflip")
+            except Exception:
+                pass
+            self._video_hflip = False
+        self.set_video_zoom(100)
+        self._show_hud("Transform: Reset")
+
+    def toggle_loop_file(self) -> None:
+        self._loop_file = not self._loop_file
+        try:
+            self.mpv.loop_file = "inf" if self._loop_file else "no"
+        except Exception:
+            pass
+        self._show_hud("Loop File: ON" if self._loop_file else "Loop File: OFF")
+
+    def open_jump_to_time_dialog(self) -> None:
+        if self.current_media is None:
+            return
+        cur_str = fmt_time(self.current_pos_ms())
+        text, ok = QInputDialog.getText(
+            self,
+            "Jump to Timestamp",
+            "Enter timestamp (HH:MM:SS, MM:SS, or seconds):",
+            text=cur_str,
+        )
+        if not ok:
+            return
+        target_ms = _parse_timestamp_ms(text)
+        if target_ms is None:
+            self._show_hud("Invalid timestamp")
+            return
+        self.seek_to(target_ms)
+        self._show_hud(f"Jump: {fmt_time(target_ms)}")
+
+    def _load_playback_positions(self) -> dict[str, dict]:
+        raw = self.settings.value("playback_positions", "")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(str(raw))
+            return data if isinstance(data, dict) else {}
+        except Exception:
+            return {}
+
+    def _save_playback_position(self) -> None:
+        if not self._resume_playback or self.current_media is None or self._duration_ms <= 15_000:
+            return
+        pos_ms = self.current_pos_ms(exact=True)
+        positions = self._load_playback_positions()
+        key = str(self.current_media.resolve())
+        if 5_000 <= pos_ms <= int(self._duration_ms * 0.95):
+            positions[key] = {"pos_ms": int(pos_ms), "ts": time.time()}
+        else:
+            positions.pop(key, None)
+        if len(positions) > 100:
+            ordered = sorted(
+                positions.items(),
+                key=lambda kv: float(kv[1].get("ts", 0.0)) if isinstance(kv[1], dict) else 0.0,
+                reverse=True,
+            )[:100]
+            positions = dict(ordered)
+        try:
+            self.settings.setValue("playback_positions", json.dumps(positions))
+        except Exception:
+            pass
+
     def toggle_waveform(self) -> None:
         self._show_waveform = not self._show_waveform
         self.seek_slider.set_show_waveform(self._show_waveform)
@@ -5897,44 +6404,27 @@ class SrtMpvPlayer(QMainWindow):
             event.accept()
             return
 
+        if event.modifiers() == Qt.KeyboardModifier.NoModifier:
+            k = event.key()
+            if Qt.Key.Key_0 <= k <= Qt.Key.Key_9 and self.current_media is not None and self._duration_ms > 0:
+                digit = k - Qt.Key.Key_0
+                target = int(round(self._duration_ms * (digit / 10.0)))
+                self.seek_to(target)
+                self._show_hud(f"Seek: {digit * 10}% ({fmt_time(target)})")
+                event.accept()
+                return
+            if k == Qt.Key.Key_Home and self.current_media is not None:
+                self.seek_to(0)
+                self._show_hud("Seek: 00:00")
+                event.accept()
+                return
+
         seqs = event_to_keyseqs(event)
         if not seqs:
             super().keyPressEvent(event)
             return
 
-        actions = {
-            "play_pause": self.toggle_play,
-            "seek_back": lambda: self.seek_relative(-self._seek_step_sec * 1000),
-            "seek_fwd": lambda: self.seek_relative(self._seek_step_sec * 1000),
-            "frame_back": lambda: self.step_frame(forward=False),
-            "frame_fwd": lambda: self.step_frame(forward=True),
-            "prev_cue": lambda: self.jump_cue(-1),
-            "next_cue": lambda: self.jump_cue(1),
-            "offset_back": lambda: self.adjust_offset(-self._offset_step_ms),
-            "offset_fwd": lambda: self.adjust_offset(self._offset_step_ms),
-            "toggle_subs": self.toggle_subtitles,
-            "toggle_sidebar": lambda: self.btn_transcript.setChecked(not self.btn_transcript.isChecked()),
-            "toggle_mute": self.toggle_mute,
-            "toggle_keep_top": self.toggle_keep_on_top,
-            "reveal_file": self.reveal_current_file,
-            "screenshot": self.save_screenshot,
-            "fullscreen": self.toggle_fullscreen,
-            "fs_controls": self._toggle_fs_controls,
-            "minimal_view": self.toggle_minimal_view,
-            "speed_down": lambda: self._step_playback_rate(-1),
-            "speed_up": lambda: self._step_playback_rate(1),
-            "font_up": lambda: self._adjust_font_size(2),
-            "font_down": lambda: self._adjust_font_size(-2),
-            "open_file": self._open_dialog,
-            "filter_transcript": self._focus_transcript_filter,
-            "copy_subtitle": self._copy_active_subtitle,
-            "edit_cue": self._edit_current_cue,
-            "undo_edit": self._undo_inline_edit,
-            "redo_edit": self._redo_inline_edit,
-            "open_settings": self.open_settings_dialog,
-        }
-
-        for act_name, handler in actions.items():
+        for act_name, handler in self._hotkey_actions.items():
             target = self._hotkey_seqs.get(act_name)
             if target is None:
                 continue
@@ -6404,10 +6894,26 @@ class SrtMpvPlayer(QMainWindow):
             self._pending_load = (path, force_transcribe)
             return
 
+        self._save_playback_position()
         self._cancel_inline_edit()
         self._hibernate_timer.stop()
         self._hibernated = False
         self._waking_from_hibernate = False
+        self._pos_cache_valid = False
+        self._cached_pos_ms = 0
+        self._chapters = []
+        self.seek_slider.set_chapters([])
+        self._video_rotate_deg = 0
+        try:
+            self.mpv.video_rotate = 0
+        except Exception:
+            pass
+        if self._video_hflip:
+            try:
+                self.mpv.command("vf", "remove", "hflip")
+            except Exception:
+                pass
+            self._video_hflip = False
         self.render_view.set_hibernated_frame(None)
         self.scrub_popup.hide()
         self._hover_state = None
@@ -6472,7 +6978,24 @@ class SrtMpvPlayer(QMainWindow):
         self.rate_combo.setCurrentIndex(default_rate_idx)
         self.rate_combo.blockSignals(False)
         self.mpv.sid = "no"
+        resume_ms = 0
+        if self._resume_playback:
+            saved_entry = self._load_playback_positions().get(str(self.current_media))
+            if isinstance(saved_entry, dict):
+                resume_ms = int(saved_entry.get("pos_ms", 0) or 0)
+        try:
+            self.mpv.start = f"{resume_ms / 1000.0:.3f}" if resume_ms > 0 else "none"
+        except Exception:
+            pass
         self.mpv.command("loadfile", str(self.current_media), "replace")
+        try:
+            self.mpv.start = "none"
+        except Exception:
+            pass
+        if resume_ms > 0:
+            self._cached_pos_ms = resume_ms
+            self._pos_cache_valid = True
+            QTimer.singleShot(200, lambda ms=resume_ms: self._show_hud(f"Resumed at {fmt_time(ms)}"))
         self.mpv.pause = False
         self.mpv.speed = 1.0
         self._refresh_playback_ui()
@@ -6504,10 +7027,17 @@ class SrtMpvPlayer(QMainWindow):
         self._refresh_playback_ui()
 
     def stop_playback(self) -> None:
+        self._save_playback_position()
         self._cancel_inline_edit()
         self._hibernate_timer.stop()
         self._hibernated = False
         self._waking_from_hibernate = False
+        self._pos_cache_valid = False
+        self._cached_pos_ms = 0
+        self._chapters = []
+        self.seek_slider.set_chapters([])
+        self._video_rotate_deg = 0
+        self._video_hflip = False
         self.render_view.set_hibernated_frame(None)
         self.scrub_popup.hide()
         self._thumb_worker.cancel_current()
@@ -6622,7 +7152,13 @@ class SrtMpvPlayer(QMainWindow):
             return
         pos = self._pending_seek_ms if self._pending_seek_ms is not None else self.current_pos_ms()
         if not self._dragging_slider and self._pending_seek_ms is None:
-            self.seek_slider.setValue(pos)
+            min_step = max(50, self._duration_ms // max(1, self.seek_slider.width() * 2))
+            if (
+                pos == 0
+                or pos >= self._duration_ms
+                or abs(pos - self.seek_slider.value()) >= min_step
+            ):
+                self.seek_slider.setValue(pos)
             self._update_time_label(pos, self._duration_ms)
 
         if self._duration_ms > 0:
@@ -6838,6 +7374,7 @@ class SrtMpvPlayer(QMainWindow):
             event.ignore()
 
     def closeEvent(self, event: QCloseEvent) -> None:
+        self._save_playback_position()
         self._closing = True
         for timer in (
             self.sync_timer,
@@ -6853,6 +7390,7 @@ class SrtMpvPlayer(QMainWindow):
             self._reembed_debounce_timer,
             self._drag_seek_timer,
             self._aspect_resize_timer,
+            self._stats_timer,
             self.render_view._sbs_cursor_timer,
             self.render_view._sbs_hud_hide_timer,
         ):
